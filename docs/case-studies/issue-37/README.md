@@ -70,7 +70,7 @@ The report doesn't say how the reporter's container set `GIT_CONFIG_GLOBAL`. Ver
 ## Verification
 
 - `sh experiments/issue-37-git-config-global-shadowing.sh` reproduces the incident. With the 0.8.2 code it shows `~/.gitconfig` unchanged and verify passing ([before](raw-logs/reproduction-before.txt)). With this PR, verify fails first, then the default run fixes both files, and verify passes ([after](raw-logs/reproduction-after.txt)).
-- `bun test` runs the regression tests. All 13 tests in `test/identity.test.js` fail against 0.8.2 and pass with this change. They use the real git with an isolated `HOME` and `GIT_CONFIG_NOSYSTEM=1` and a mock `gh`. They cover the shadowed `~/.gitconfig`, XDG files, local and environment overrides, dry run, a simulated single-file mount (the test checks that the inode is unchanged), reset, and option conflicts.
+- `bun test` runs the regression tests. All 14 tests in `test/identity.test.js` fail against 0.8.2 and pass with this change. They use the real git with an isolated `HOME` and `GIT_CONFIG_NOSYSTEM=1` and a mock `gh`. They cover the shadowed `~/.gitconfig`, XDG files, local and environment overrides, dry run, a simulated single-file mount (the test checks that the inode is unchanged), reset, and option conflicts.
 - The single-file mount case was also checked against the real bind-mounted `/home/box/.gitconfig` in this container. Plain `git config --global` and `gh auth setup-git` fail with EBUSY, and the fixed `runGhAuthSetupGit` succeeds with the file content unchanged ([log](raw-logs/single-file-bind-mount-ebusy.txt)).
 
 The issue's transcripts are archived in [issue-report.md](raw-logs/issue-report.md). The reproduction logs replace temporary paths with `<tmp>` and contain no tokens.
