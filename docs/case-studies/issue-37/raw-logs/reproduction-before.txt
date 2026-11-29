@@ -1,0 +1,54 @@
+$ env | grep GIT_CONFIG_GLOBAL
+GIT_CONFIG_GLOBAL=<tmp>/home/.config/git/config
+$ gh-setup-git-identity
+
+Fetching GitHub user information...
+  GitHub user: konard
+  GitHub email: konard@example.test
+
+Configuring git (global)...
+  Git identity configured successfully!
+Git credential helper configured for GitHub CLI
+
+  Git configured:
+    user.name:  konard
+    user.email: konard@example.test
+  Scope: global (--global)
+
+Git identity setup complete!
+
+You can verify your configuration with:
+  gh auth status
+  git config --global user.name
+  git config --global user.email
+$ cat ~/.gitconfig
+[user]
+	name = msidoai
+	email = 219087574+msidoai@users.noreply.github.com
+$ cat $GIT_CONFIG_GLOBAL
+[user]
+	name = konard
+	email = konard@example.test
+[credential "https://github.com"]
+	helper = 
+	helper = !/usr/bin/gh auth git-credential
+$ git config --global --show-origin --get user.name
+file:<tmp>/home/.config/git/config	konard
+$ env -u GIT_CONFIG_GLOBAL git config --global --show-origin --get user.name   # e.g. a shell or service without the variable
+file:<tmp>/home/.gitconfig	msidoai
+$ gh-setup-git-identity --verify
+Verifying git identity configuration...
+
+1. GitHub CLI authentication status:
+   $ gh auth status
+
+
+2. Git user.name (global):
+   $ git config --global user.name
+   konard
+
+3. Git user.email (global):
+   $ git config --global user.email
+   konard@example.test
+
+Verification complete!

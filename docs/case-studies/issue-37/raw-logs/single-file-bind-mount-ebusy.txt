@@ -1,0 +1,17 @@
+$ findmnt -T ~/.gitconfig -o TARGET,FSTYPE,OPTIONS
+TARGET               FSTYPE OPTIONS
+/home/box/.gitconfig ext4   rw,relatime,discard,errors=remount-ro,commit=30
+$ git config --global --replace-all credential.https://github.com.helper "" (direct)
+error: could not write config file /home/box/.gitconfig: Device or resource busy
+exit code: 4
+$ gh auth setup-git -h github.com (direct)
+failed to set up git credential helper: failed to run git: error: could not write config file /home/box/.gitconfig: Device or resource busy
+
+exit code: 1
+$ bun -e "runGhAuthSetupGit({ verbose: true })"   # fixed library
+Running: gh auth setup-git -h github.com
+/home/box/.gitconfig cannot be replaced atomically (failed to set up git credential helper: failed to run git: error: could not write config file /home/box/.gitconfig: Device or resource busy); rewriting it in place
+Git credential helper configured for GitHub CLI
+result: true
+$ cmp ~/.gitconfig <backup taken before the experiment>
+identical

@@ -176,3 +176,49 @@ test('default export contains all functions', async () => {
   assert.ok(typeof defaultExport.setupGitIdentity === 'function');
   assert.ok(typeof defaultExport.verifyGitIdentity === 'function');
 });
+
+// Test: global config file resolution mirrors git (issue #37)
+test('getGlobalGitConfigPaths - GIT_CONFIG_GLOBAL replaces both conventional files', async () => {
+  const { getGlobalGitConfigPaths } = await import('../src/index.js');
+  const redirected = getGlobalGitConfigPaths({ HOME: '/nonexistent-home', GIT_CONFIG_GLOBAL: '/nonexistent-home/.config/git/config' });
+  assert.deepEqual(redirected.read, ['/nonexistent-home/.config/git/config']);
+  assert.equal(redirected.write, '/nonexistent-home/.config/git/config');
+  assert.ok(redirected.candidates.includes('/nonexistent-home/.gitconfig'));
+
+  const conventional = getGlobalGitConfigPaths({ HOME: '/nonexistent-home', XDG_CONFIG_HOME: '/nonexistent-xdg' });
+  assert.equal(conventional.override, null);
+  assert.deepEqual(conventional.read, ['/nonexistent-xdg/git/config', '/nonexistent-home/.gitconfig']);
+  assert.equal(conventional.write, '/nonexistent-home/.gitconfig');
+});
+
+// Test: mismatch classification (issue #37)
+test('findGitIdentityMismatches - separates stale, missing and overriding values', async () => {
+  const { findGitIdentityMismatches } = await import('../src/index.js');
+  const source = (key, value, scope, active = true) => ({ key, value, scope, origin: scope, path: null, active });
+  const identity = { username: 'konard', email: 'konard@example.test' };
+
+  const result = findGitIdentityMismatches([
+    source('user.name', 'konard', 'global'),
+    source('user.name', 'msidoai', 'global', false),
+    source('user.email', 'msidoai@example.test', 'global', false),
+    source('user.name', 'repo', 'local'),
+    source('user.name', 'system', 'system')
+  ], identity);
+  assert.deepEqual(result.mismatches.map((item) => item.value), ['msidoai', 'msidoai@example.test']);
+  assert.deepEqual(result.missing, ['user.email']);
+  assert.deepEqual(result.overrides.map((item) => item.value), ['repo']);
+
+  const local = findGitIdentityMismatches([source('user.name', 'repo', 'local'), source('user.name', 'x', 'global')], identity, { scope: 'local' });
+  assert.deepEqual(local.mismatches.map((item) => item.value), ['repo']);
+  assert.deepEqual(local.overrides, []);
+});
+
+// Test: new exports (issue #37)
+test('new identity, verification and reset functions are exported', async () => {
+  const module = await import('../src/index.js');
+  for (const name of ['getGlobalGitConfigPaths', 'inspectGitIdentity', 'findGitIdentityMismatches', 'describeGitIdentitySource',
+    'checkGitIdentity', 'unsetGitConfig', 'listGhAccounts', 'runGhAuthLogout', 'resetConfiguration']) {
+    assert.ok(typeof module[name] === 'function', name);
+    assert.ok(typeof module.default[name] === 'function', name);
+  }
+});
