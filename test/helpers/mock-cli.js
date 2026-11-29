@@ -4,7 +4,7 @@
  */
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -104,7 +104,8 @@ exec ${JSON.stringify(realGitPath)} "$@"
  */
 export function runCliWithMockAuth(scenario, args = [], options = {}) {
   const { scope = 'user', env = {}, input, entrypoint = [cliPath], realGit = false, files = {}, setup, inspect } = options;
-  const root = mkdtempSync(join(tmpdir(), 'gh-setup-git-identity-auth-'));
+  // Resolve symlinks (macOS: /var -> /private/var) so paths match what git and process.cwd() report.
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'gh-setup-git-identity-auth-')));
   const cwd = join(root, 'work');
   const home = join(root, 'home');
   const bin = join(root, 'bin');
