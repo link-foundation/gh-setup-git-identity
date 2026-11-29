@@ -34,6 +34,9 @@ gh-setup-git-identity
 - **Automatic identity setup**: Fetches username and email from GitHub
 - **Global and local configuration**: Configure git globally or per-repository
 - **Authentication recovery**: Starts login when signed out or when the active credential lacks email access
+- **Mismatch detection and repair**: Finds identities that differ from the GitHub account in every global config file (including files hidden by `GIT_CONFIG_GLOBAL`) and fixes them
+- **Verification**: `--verify` compares the git identity with the GitHub account and exits with code 1 on mismatch
+- **Reset**: `--reset` returns to clean defaults (no login, no gh credential helper, no git identity)
 - **Git credential helper setup**: Automatically runs `gh auth setup-git` to configure git to use GitHub CLI for HTTPS authentication
 - **Dry-run mode**: Preview changes without making them
 - **Cross-platform**: Works on macOS, Linux, and Windows
@@ -76,8 +79,14 @@ gh-setup-git-identity --local
 # Preview what would be configured (dry run)
 gh-setup-git-identity --dry-run
 
-# Verify current git identity configuration
+# Verify that git uses the GitHub account's identity (exit code 1 on mismatch)
 gh-setup-git-identity --verify
+
+# Repair the identity without logging in (--refresh is an alias)
+gh-setup-git-identity --repair
+
+# Reset to clean defaults (log out, remove gh credential helper and git identity)
+gh-setup-git-identity --reset
 
 # Enable verbose output
 gh-setup-git-identity --verbose
@@ -92,8 +101,9 @@ Git Identity Options:
   --global, -g         Set git config globally (default: true)
   --local, -l          Set git config locally (in current repository)
   --dry-run, --dry     Dry run - show what would be done without making changes
-  --verify             Verify current git identity configuration
-  --repair             Repair git identity without triggering login (requires existing auth)
+  --verify             Verify that the git identity matches the GitHub account (exit code 1 on mismatch)
+  --repair, --refresh  Repair git identity without triggering login (requires existing auth)
+  --reset              Reset to clean defaults: log out locally, remove gh credential helper and git identity
   --no-auto-login      Disable automatic login and re-login
   --verbose, -v        Enable verbose output
 
@@ -181,14 +191,36 @@ Configuring git (global)...
     user.name:  your-username
     user.email: your-email@example.com
   Scope: global (--global)
+  Config file: /home/you/.gitconfig
 
 Git identity setup complete!
 
 You can verify your configuration with:
+  gh-setup-git-identity --verify
   gh auth status
   git config --global user.name
   git config --global user.email
 ```
+
+### When the Existing Identity Belongs to Another Account
+
+Every run compares the existing identity with the GitHub account before writing. Values that differ are reported as information and replaced, so switching GitHub accounts also switches the git identity:
+
+```
+Existing git identity does not match the GitHub account:
+  user.name is "previous-account" in /home/you/.gitconfig (not read by git while GIT_CONFIG_GLOBAL=/home/you/.config/git/config), expected "your-username"
+  Reconfiguring to match the GitHub account...
+```
+
+The tool checks all global config files git knows about:
+
+- `GIT_CONFIG_GLOBAL` (when set, git reads only this file for `--global`)
+- `$XDG_CONFIG_HOME/git/config` or `~/.config/git/config`
+- `~/.gitconfig`
+
+A stale identity in a file hidden by `GIT_CONFIG_GLOBAL` is updated too, because tools and shells started without that variable still read it. Values that take precedence over the selected scope (a repository's `.git/config`, `GIT_CONFIG_COUNT`/`GIT_CONFIG_PARAMETERS`, or `GIT_AUTHOR_*`/`GIT_COMMITTER_*`) are reported but not changed. Use `--verbose` to see every file and value that was inspected.
+
+If `~/.gitconfig` is a single-file bind mount (common in containers), git cannot replace it and fails with `Device or resource busy`. The tool then updates a temporary copy and writes it back in place, for both the identity and `gh auth setup-git`.
 
 ### Verifying Configuration
 
@@ -197,6 +229,22 @@ You can verify your git identity configuration at any time using:
 ```bash
 gh-setup-git-identity --verify
 ```
+
+It prints `gh auth status`, the values of `git config --global user.name` and `user.email` with the file they come from, and a comparison of every identity source with the GitHub account:
+
+```
+4. Comparison with the GitHub account:
+   Global git config: /home/you/.config/git/config (GIT_CONFIG_GLOBAL)
+   GitHub user:  your-username
+   GitHub email: your-email@example.com
+   ✓ user.name "your-username" in /home/you/.config/git/config (global)
+   ✗ user.name "previous-account" in /home/you/.gitconfig (not read by git while GIT_CONFIG_GLOBAL=/home/you/.config/git/config)
+
+Verification failed: git identity does not match the GitHub account.
+Run gh-setup-git-identity --repair to fix it.
+```
+
+`--verify` exits with code 1 when the identity is missing or differs from the GitHub account, so it can be used in scripts. If the GitHub account cannot be read, it only checks that an identity is set.
 
 Or by running the three verification commands directly:
 
@@ -227,14 +275,37 @@ If your git identity configuration becomes corrupted or misconfigured (e.g., emp
 ```bash
 # Repair git identity using existing authentication
 gh-setup-git-identity --repair
+
+# Same as --repair
+gh-setup-git-identity --refresh
 ```
 
 This is useful when:
 - Git operations fail with "empty ident name not allowed" error
 - The `user.name` or `user.email` was accidentally cleared or corrupted
+- The git identity still belongs to a previously used GitHub account
 - You want to reconfigure git identity without going through the login flow again
 
 The `--repair` option requires an existing GitHub CLI login with access to the primary email. It reports authentication or permission errors without starting login.
+
+### Resetting to Clean Defaults
+
+`--reset` removes what this tool and GitHub CLI configured, returning to an unauthenticated state:
+
+```bash
+# Preview what would be removed
+gh-setup-git-identity --reset --dry-run
+
+# Reset
+gh-setup-git-identity --reset
+```
+
+It:
+- logs out every GitHub CLI account on the host with `gh auth logout --user <login> --no-revoke` (tokens are removed locally but not revoked, so other environments sharing them keep working)
+- removes the `credential.https://<host>.helper` entries written by `gh auth setup-git` (and `gist.github.com` for `github.com`) from all global config files, keeping entries that contain other helpers
+- removes `user.name` and `user.email` from the selected scope (for `--global`, from all global config files)
+
+Credentials from `GH_TOKEN`/`GITHUB_TOKEN` cannot be removed by logging out; `--reset` reports them so you can unset the variable. Run `gh-setup-git-identity` afterwards to log in and configure git again.
 
 ### Disabling Auto-Login
 
@@ -352,13 +423,43 @@ Setup git identity based on GitHub user.
 - `options.verbose` - Enable verbose logging (default: `false`)
 - `options.logger` - Custom logger (default: `console`)
 
-**Returns:** `Promise<{username: string, email: string}>`
+Existing identity values that differ from the GitHub account are reported and replaced in the selected scope and, for the global scope, in every global config file (including files hidden by `GIT_CONFIG_GLOBAL`). Nothing is written when the identity already matches.
+
+**Returns:** `Promise<{username: string, email: string, configFile: string|null, updatedFiles: string[]}>` - `configFile` is the file git reads `user.name` from; `updatedFiles` lists other global files whose stale identity was replaced
 
 #### `verifyGitIdentity(options?)`
 
 Get current git identity configuration.
 
 **Returns:** `Promise<{username: string|null, email: string|null}>`
+
+#### `checkGitIdentity(options?)`
+
+Compare the git identity with the GitHub account (`options.scope`, `options.hostname`).
+
+**Returns:** `Promise<{github, githubError, sources, mismatches, missing, overrides, matches}>` - `matches` is `true`/`false`, or `null` when the GitHub account could not be read
+
+#### `inspectGitIdentity(options?)`
+
+List every `user.name`/`user.email` value with its scope and origin, including global files git ignores while `GIT_CONFIG_GLOBAL` is set (`active: false`) and `GIT_AUTHOR_*`/`GIT_COMMITTER_*` variables.
+
+**Returns:** `Promise<{globalPaths, sources: Array<{key, value, scope, origin, path, active}>}>`
+
+#### `getGlobalGitConfigPaths(env?)`
+
+Resolve the global config files the way git does.
+
+**Returns:** `{override, user, xdg, read: string[], write: string, candidates: string[]}`
+
+#### `resetConfiguration(options?)`
+
+Log out locally, remove the gh credential helper and the git identity (`options.hostname`, `options.scope`, `options.dryRun`).
+
+**Returns:** `Promise<{loggedOut: string[], kept: Array<{login, reason}>, removed: string[], failures: string[]}>`
+
+#### `listGhAccounts(options?)` / `runGhAuthLogout(options?)`
+
+List GitHub CLI accounts for a host, and log one out without revoking its token.
 
 ## Multi-Environment Usage
 
@@ -443,7 +544,12 @@ gh-setup-git-identity/
 │   ├── index.js          # Core library
 │   └── cli.js            # CLI interface
 ├── test/
-│   └── index.test.js     # Tests
+│   ├── index.test.js     # Library tests
+│   ├── cli.test.js       # CLI tests
+│   ├── identity.test.js  # Identity mismatch, verify and reset tests
+│   └── helpers/          # Mock gh/git runner
+├── docs/case-studies/    # Incident case studies
+├── experiments/          # Reproduction scripts
 ├── .changeset/           # Changesets for versioning
 ├── .github/
 │   └── workflows/        # CI/CD workflows
