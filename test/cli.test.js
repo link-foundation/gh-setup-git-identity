@@ -3,11 +3,12 @@
  */
 
 import { test, assert } from 'test-anywhere';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runCliWithMockAuth, loginCalls, configCalls } from './helpers/mock-cli.js';
 
 const cliPath = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 const packageDir = fileURLToPath(new URL('../', import.meta.url));
@@ -36,87 +37,6 @@ test('CLI --version uses its own package from an unrelated directory', () => {
   }
 });
 
-const mockCommands = `#!/bin/sh
-name=$(basename "$0")
-printf '%s %s\\n' "$name" "$*" >> "$MOCK_CALLS"
-case "$name:$1:$2" in
-  git:config:*) exit 0 ;;
-  gh:auth:status)
-    if [ "$MOCK_SCENARIO" = legacy-gh ] && [ "$5" = --active ]; then
-      echo 'unknown flag: --active' >&2
-      exit 1
-    fi
-    case "$MOCK_SCENARIO" in signed-out|fresh-login) exit 1 ;; esac ;;
-  gh:auth:login)
-    test "$MOCK_SCENARIO" != cancel || exit 1
-    case " $* " in
-      *' --with-token '*)
-        case " $* " in *' -s '*|*' --web '*) exit 2 ;; esac
-        read -r token
-        test "$token" = fixture-token || exit 2 ;;
-    esac
-    touch "$MOCK_LOGIN"
-    ;;
-  gh:auth:setup-git) exit 0 ;;
-  gh:api:user)
-    if [ -e "$MOCK_LOGIN" ]; then echo new-account; else echo old-account; fi ;;
-  gh:api:user/emails)
-    if [ "$MOCK_SCENARIO" = healthy ]; then
-      echo old@example.test
-    elif [ -e "$MOCK_LOGIN" ] && [ "$MOCK_SCENARIO" != persistent ] && [ "$MOCK_SCENARIO" != signed-out ]; then
-      echo new@example.test
-    elif [ "$MOCK_SCENARIO" = no-primary ]; then
-      exit 0
-    elif [ "$MOCK_SCENARIO" = bare-404 ]; then
-      echo 'gh: Not Found (HTTP 404)' >&2
-      exit 1
-    elif [ "$MOCK_SCENARIO" = pat-denied ]; then
-      echo 'gh: Resource not accessible by personal access token (HTTP 403)' >&2
-      exit 1
-    else
-      echo 'gh: Not Found (HTTP 404)' >&2
-      printf 'gh: This API operation needs the "%s" scope. To request it, run:  gh auth refresh -h github.com -s %s\\n' "$MOCK_SCOPE" "$MOCK_SCOPE" >&2
-      exit 1
-    fi ;;
-  *) echo "Unexpected command: $name $*" >&2; exit 2 ;;
-esac
-`;
-
-function runCliWithMockAuth(scenario, args = [], { scope = 'user', env = {}, input, entrypoint = [cliPath] } = {}) {
-  const cwd = mkdtempSync(join(tmpdir(), 'gh-setup-git-identity-auth-'));
-  const callsFile = join(cwd, 'calls');
-  try {
-    writeFileSync(join(cwd, 'gh'), mockCommands, { mode: 0o755 });
-    writeFileSync(join(cwd, 'git'), mockCommands, { mode: 0o755 });
-    writeFileSync(callsFile, '');
-    const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-      !/^(GH_|GITHUB_(?:ENTERPRISE_)?TOKEN$)/.test(key)
-    ));
-    const result = spawnSync(process.execPath, [...entrypoint, ...args], {
-      cwd,
-      encoding: 'utf8',
-      timeout: 10000,
-      input,
-      env: {
-        ...cleanEnv,
-        PATH: `${cwd}:${cleanEnv.PATH}`,
-        MOCK_CALLS: callsFile,
-        MOCK_LOGIN: join(cwd, 'login'),
-        MOCK_SCENARIO: scenario,
-        MOCK_SCOPE: scope,
-        ...env
-      }
-    });
-    if (result.error) throw result.error;
-    return { ...result, calls: readFileSync(callsFile, 'utf8').trim().split('\n').filter(Boolean) };
-  } finally {
-    rmSync(cwd, { recursive: true, force: true });
-  }
-}
-
-const loginCalls = (calls) => calls.filter((call) => call.startsWith('gh auth login '));
-const configCalls = (calls) => calls.filter((call) => call.startsWith('git config '));
-
 test('CLI signs in again when an authenticated account lacks the user scope', () => {
   const { status, stdout, stderr, calls } = runCliWithMockAuth('missing-scope');
   assert.equal(status, 0, stderr);
@@ -126,8 +46,8 @@ test('CLI signs in again when an authenticated account lacks the user scope', ()
   assert.equal(calls.filter((call) => call.startsWith('gh api user --')).length, 2);
   assert.equal(calls.filter((call) => call.startsWith('gh api user/emails ')).length, 2);
   assert.deepEqual(configCalls(calls), [
-    'git config --global user.name new-account',
-    'git config --global user.email new@example.test'
+    'git config --global --replace-all user.name new-account',
+    'git config --global --replace-all user.email new@example.test'
   ]);
   assert.equal(calls.filter((call) => call === 'gh auth setup-git -h github.com').length, 1);
   assert.ok(calls.indexOf('gh auth setup-git -h github.com') > calls.indexOf(loginCalls(calls)[0]));
@@ -149,8 +69,8 @@ test('CLI recovery uses the selected host, flags, scopes and local Git configura
   assert.ok(apiCalls.every((call) => call.includes('--hostname enterprise.example.test')));
   assert.ok(calls.includes('gh auth setup-git -h enterprise.example.test'));
   assert.deepEqual(configCalls(calls), [
-    'git config --local user.name new-account',
-    'git config --local user.email new@example.test'
+    'git config --local --replace-all user.name new-account',
+    'git config --local --replace-all user.email new@example.test'
   ]);
 });
 

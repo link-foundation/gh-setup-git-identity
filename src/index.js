@@ -258,7 +258,15 @@ export async function runGhAuthSetupGit(options = {}) {
 
   log.debug(() => `Running: gh ${args.join(' ')}`);
 
-  const result = await execCommand('gh', args);
+  let result = await execCommand('gh', args);
+
+  const path = getGlobalGitConfigPaths().write;
+  if (result.exitCode !== 0 && isBusyError(result.stderr) && existsSync(path)) {
+    // gh writes through `git config --global`; let it update a copy and write that back in place.
+    log.debug(() => `${path} cannot be replaced atomically (${result.stderr}); rewriting it in place`);
+    result = await rewriteConfigInPlace(path, (copy) =>
+      execCommand('gh', args, { env: { ...process.env, GIT_CONFIG_GLOBAL: copy } }));
+  }
 
   if (result.exitCode !== 0) {
     log.error(() => `Failed to setup git credential helper: ${result.stderr}`);
@@ -481,12 +489,12 @@ function writeFailureHint(stderr, path) {
  * when the file is a single-file bind mount (common in containers), even though the file
  * itself is writable. Writing the result back in place keeps the mounted inode.
  */
-async function writeGitConfigInPlace(path, args) {
+async function rewriteConfigInPlace(path, update) {
   const dir = mkdtempSync(join(tmpdir(), 'gh-setup-git-identity-'));
   try {
     const copy = join(dir, 'config');
     writeFileSync(copy, readFileSync(path), { mode: 0o600 });
-    const result = await execCommand('git', ['config', '--file', copy, ...args]);
+    const result = await update(copy);
     if (result.exitCode === 0) {
       writeFileSync(path, readFileSync(copy));
     }
@@ -513,7 +521,7 @@ async function runGitConfigWrite(target, args, log) {
   let result = await execCommand('git', ['config', ...location, ...args]);
   if (result.exitCode !== 0 && path && isBusyError(result.stderr)) {
     log.debug(() => `${path} cannot be replaced atomically (${result.stderr}); rewriting it in place`);
-    result = await writeGitConfigInPlace(path, args);
+    result = await rewriteConfigInPlace(path, (copy) => execCommand('git', ['config', '--file', copy, ...args]));
   }
   return { ...result, path };
 }
