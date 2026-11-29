@@ -1,0 +1,101 @@
+$ env | grep GIT_CONFIG_GLOBAL
+GIT_CONFIG_GLOBAL=<tmp>/home/.config/git/config
+$ gh-setup-git-identity --verify   # before: ~/.gitconfig still has the previous account
+Verifying git identity configuration...
+
+1. GitHub CLI authentication status:
+   $ gh auth status
+
+
+2. Git user.name (global):
+   $ git config --global user.name
+   (not set)
+
+3. Git user.email (global):
+   $ git config --global user.email
+   (not set)
+
+4. Comparison with the GitHub account:
+   Global git config: <tmp>/home/.config/git/config (GIT_CONFIG_GLOBAL)
+   GitHub user:  konard
+   GitHub email: konard@example.test
+   ✗ user.name "msidoai" in <tmp>/home/.gitconfig (not read by git while GIT_CONFIG_GLOBAL=<tmp>/home/.config/git/config)
+   ✗ user.email "219087574+msidoai@users.noreply.github.com" in <tmp>/home/.gitconfig (not read by git while GIT_CONFIG_GLOBAL=<tmp>/home/.config/git/config)
+   ✗ user.name is not set (global)
+   ✗ user.email is not set (global)
+
+Verification failed: git identity does not match the GitHub account.
+Run gh-setup-git-identity --repair to fix it.
+exit code: 1
+$ gh-setup-git-identity
+
+Fetching GitHub user information...
+  GitHub user: konard
+  GitHub email: konard@example.test
+
+Existing git identity does not match the GitHub account:
+  user.name is "msidoai" in <tmp>/home/.gitconfig (not read by git while GIT_CONFIG_GLOBAL=<tmp>/home/.config/git/config), expected "konard"
+  user.email is "219087574+msidoai@users.noreply.github.com" in <tmp>/home/.gitconfig (not read by git while GIT_CONFIG_GLOBAL=<tmp>/home/.config/git/config), expected "konard@example.test"
+  Reconfiguring to match the GitHub account...
+
+Configuring git (global)...
+  Updated stale identity in <tmp>/home/.gitconfig
+  Git identity configured successfully!
+Git credential helper configured for GitHub CLI
+
+  Git configured:
+    user.name:  konard
+    user.email: konard@example.test
+  Scope: global (--global)
+  Config file: <tmp>/home/.config/git/config
+
+Git identity setup complete!
+
+You can verify your configuration with:
+  gh-setup-git-identity --verify
+  gh auth status
+  git config --global user.name
+  git config --global user.email
+$ cat ~/.gitconfig
+[user]
+	name = konard
+	email = konard@example.test
+$ cat $GIT_CONFIG_GLOBAL
+[user]
+	name = konard
+	email = konard@example.test
+[credential "https://github.com"]
+	helper = 
+	helper = !/usr/bin/gh auth git-credential
+$ git config --global --show-origin --get user.name
+file:<tmp>/home/.config/git/config	konard
+$ env -u GIT_CONFIG_GLOBAL git config --global --show-origin --get user.name   # e.g. a shell or service without the variable
+file:<tmp>/home/.gitconfig	konard
+$ gh-setup-git-identity --verify
+Verifying git identity configuration...
+
+1. GitHub CLI authentication status:
+   $ gh auth status
+
+
+2. Git user.name (global):
+   $ git config --global user.name
+   konard
+   (from <tmp>/home/.config/git/config)
+
+3. Git user.email (global):
+   $ git config --global user.email
+   konard@example.test
+   (from <tmp>/home/.config/git/config)
+
+4. Comparison with the GitHub account:
+   Global git config: <tmp>/home/.config/git/config (GIT_CONFIG_GLOBAL)
+   GitHub user:  konard
+   GitHub email: konard@example.test
+   ✓ user.name "konard" in <tmp>/home/.config/git/config (global)
+   ✓ user.email "konard@example.test" in <tmp>/home/.config/git/config (global)
+   ✓ user.name "konard" in <tmp>/home/.gitconfig (not read by git while GIT_CONFIG_GLOBAL=<tmp>/home/.config/git/config)
+   ✓ user.email "konard@example.test" in <tmp>/home/.gitconfig (not read by git while GIT_CONFIG_GLOBAL=<tmp>/home/.config/git/config)
+
+Verification complete! Git identity matches the GitHub account.
+exit code: 0

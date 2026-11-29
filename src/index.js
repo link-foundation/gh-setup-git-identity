@@ -6,10 +6,15 @@
  * This library provides functionality to:
  * - Check if GitHub CLI is authenticated
  * - Get GitHub user information (username and email)
- * - Configure git user.name and user.email
+ * - Configure git user.name and user.email, replacing stale identities
+ * - Verify that the git identity matches the GitHub account
+ * - Reset to clean defaults (no login, credential helper or identity)
  */
 
 import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import makeLog from 'log-lazy';
 
 /**
@@ -414,31 +419,156 @@ export async function getGitHubUserInfo(options = {}) {
 }
 
 /**
+ * Git identity keys managed by this tool
+ */
+export const identityKeys = ['user.name', 'user.email'];
+
+const identityEnvironmentVariables = {
+  GIT_AUTHOR_NAME: 'user.name',
+  GIT_COMMITTER_NAME: 'user.name',
+  GIT_AUTHOR_EMAIL: 'user.email',
+  GIT_COMMITTER_EMAIL: 'user.email'
+};
+
+// Values written by `gh auth setup-git`: an empty entry resetting inherited helpers,
+// followed by `!<path to gh> auth git-credential`.
+const ghCredentialHelperPattern = /^$|^!.*gh(?:\.exe)?["']? auth git-credential$/;
+
+function unique(values) {
+  return [...new Set(values)];
+}
+
+/**
+ * Resolve the files git uses for its global ("--global") configuration
+ *
+ * Mirrors git: GIT_CONFIG_GLOBAL replaces both conventional files. Otherwise git reads
+ * $XDG_CONFIG_HOME/git/config (or ~/.config/git/config) and then ~/.gitconfig, and writes
+ * to ~/.gitconfig unless only the XDG file exists.
+ *
+ * @param {Object} env - Environment variables (default: process.env)
+ * @returns {{override: string|null, user: string, xdg: string, read: string[], write: string, candidates: string[]}}
+ */
+export function getGlobalGitConfigPaths(env = process.env) {
+  const home = env.HOME || homedir();
+  const user = resolve(home, '.gitconfig');
+  const xdg = resolve(env.XDG_CONFIG_HOME || join(home, '.config'), 'git', 'config');
+  const override = env.GIT_CONFIG_GLOBAL ? resolve(env.GIT_CONFIG_GLOBAL) : null;
+  const read = override ? [override] : [xdg, user];
+  const write = override || (!existsSync(user) && existsSync(xdg) ? xdg : user);
+  return { override, user, xdg, read, write, candidates: unique([write, ...read, user, xdg]) };
+}
+
+function scopeFlagFor(scope) {
+  return scope === 'local' ? '--local' : '--global';
+}
+
+function isBusyError(stderr) {
+  return /Device or resource busy/i.test(stderr);
+}
+
+function writeFailureHint(stderr, path) {
+  if (/Read-only file system|Permission denied/i.test(stderr)) {
+    return `\n${path || 'The git config file'} is not writable (for example, a read-only bind mount). ` +
+      'Make it writable, or point GIT_CONFIG_GLOBAL to a writable file.';
+  }
+  return '';
+}
+
+/**
+ * Rewrite a config file in place through a temporary copy.
+ *
+ * git replaces config files by renaming a lock file over them. The rename fails with EBUSY
+ * when the file is a single-file bind mount (common in containers), even though the file
+ * itself is writable. Writing the result back in place keeps the mounted inode.
+ */
+async function writeGitConfigInPlace(path, args) {
+  const dir = mkdtempSync(join(tmpdir(), 'gh-setup-git-identity-'));
+  try {
+    const copy = join(dir, 'config');
+    writeFileSync(copy, readFileSync(path), { mode: 0o600 });
+    const result = await execCommand('git', ['config', '--file', copy, ...args]);
+    if (result.exitCode === 0) {
+      writeFileSync(path, readFileSync(copy));
+    }
+    return result;
+  } catch (error) {
+    return { stdout: '', stderr: error.message, exitCode: 1 };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Run a writing `git config` command against a scope or a specific file
+ *
+ * @param {{scope?: string, file?: string}} target - Where to write
+ * @param {string[]} args - Arguments after the location flag
+ * @param {Object} log - Logger
+ * @returns {Promise<{stdout: string, stderr: string, exitCode: number, path: string|null}>}
+ */
+async function runGitConfigWrite(target, args, log) {
+  const location = target.file ? ['--file', target.file] : [scopeFlagFor(target.scope)];
+  const path = target.file || (target.scope === 'local' ? null : getGlobalGitConfigPaths().write);
+  log.debug(() => `Running: git config ${[...location, ...args].join(' ')}`);
+  let result = await execCommand('git', ['config', ...location, ...args]);
+  if (result.exitCode !== 0 && path && isBusyError(result.stderr)) {
+    log.debug(() => `${path} cannot be replaced atomically (${result.stderr}); rewriting it in place`);
+    result = await writeGitConfigInPlace(path, args);
+  }
+  return { ...result, path };
+}
+
+/**
  * Set git config value
  *
  * @param {string} key - Config key (e.g., 'user.name')
  * @param {string} value - Config value
  * @param {Object} options - Options
  * @param {string} options.scope - 'global' or 'local' (default: 'global')
+ * @param {string} options.file - Write to this config file instead of a scope
  * @param {boolean} options.verbose - Enable verbose logging
  * @param {Object} options.logger - Custom logger
  * @returns {Promise<void>}
  */
 export async function setGitConfig(key, value, options = {}) {
-  const { scope = 'global', verbose = false, logger = console } = options;
+  const { scope = 'global', file, verbose = false, logger = console } = options;
   const log = createDefaultLogger({ verbose, logger });
 
-  const scopeFlag = scope === 'local' ? '--local' : '--global';
+  log.debug(() => `Setting git config ${key} = ${value} (${file || scope})`);
 
-  log.debug(() => `Setting git config ${key} = ${value} (${scope})`);
-
-  const result = await execCommand('git', ['config', scopeFlag, key, value]);
+  // --replace-all also repairs duplicated keys, which plain `git config key value` rejects.
+  const result = await runGitConfigWrite({ scope, file }, ['--replace-all', key, value], log);
 
   if (result.exitCode !== 0) {
-    throw new Error(`Failed to set git config ${key}: ${result.stderr}`);
+    throw new Error(`Failed to set git config ${key}: ${result.stderr}${writeFailureHint(result.stderr, result.path)}`);
   }
 
   log.debug(() => `Successfully set git config ${key}`);
+}
+
+/**
+ * Remove all values of a git config key
+ *
+ * @param {string} key - Config key (e.g., 'user.name')
+ * @param {Object} options - Options
+ * @param {string} options.scope - 'global' or 'local' (default: 'global')
+ * @param {string} options.file - Remove from this config file instead of a scope
+ * @param {boolean} options.verbose - Enable verbose logging
+ * @param {Object} options.logger - Custom logger
+ * @returns {Promise<boolean>} True if values were removed, false if the key was not set
+ */
+export async function unsetGitConfig(key, options = {}) {
+  const { scope = 'global', file, verbose = false, logger = console } = options;
+  const log = createDefaultLogger({ verbose, logger });
+
+  const result = await runGitConfigWrite({ scope, file }, ['--unset-all', key], log);
+
+  // Exit code 5 means the key was not set.
+  if (result.exitCode === 5) return false;
+  if (result.exitCode !== 0) {
+    throw new Error(`Failed to unset git config ${key}: ${result.stderr}${writeFailureHint(result.stderr, result.path)}`);
+  }
+  return true;
 }
 
 /**
@@ -455,7 +585,7 @@ export async function getGitConfig(key, options = {}) {
   const { scope = 'global', verbose = false, logger = console } = options;
   const log = createDefaultLogger({ verbose, logger });
 
-  const scopeFlag = scope === 'local' ? '--local' : '--global';
+  const scopeFlag = scopeFlagFor(scope);
 
   log.debug(() => `Getting git config ${key} (${scope})`);
 
@@ -472,8 +602,142 @@ export async function getGitConfig(key, options = {}) {
   return value;
 }
 
+async function getConfigFileValues(file, key) {
+  const result = await execCommand('git', ['config', '--file', file, '--get-all', key]);
+  return result.exitCode === 0 ? result.stdout.split('\n') : [];
+}
+
+function parseOrigin(origin) {
+  if (!origin.startsWith('file:')) return null;
+  const path = origin.slice('file:'.length);
+  return resolve(path.startsWith('"') ? JSON.parse(path) : path);
+}
+
+async function getActiveConfigValues(key, globalPaths) {
+  let result = await execCommand('git', ['config', '--show-origin', '--show-scope', '--get-all', key]);
+  let withScope = true;
+  if (result.exitCode !== 0 && /show-scope/.test(result.stderr)) {
+    // git < 2.26 has no --show-scope.
+    withScope = false;
+    result = await execCommand('git', ['config', '--show-origin', '--get-all', key]);
+  }
+  if (result.exitCode !== 0) return [];
+
+  return result.stdout.split('\n').map((line) => {
+    const fields = line.split('\t');
+    if (fields.length < (withScope ? 3 : 2)) return null;
+    const [scope, origin, ...value] = withScope ? fields : [null, ...fields];
+    const path = parseOrigin(origin);
+    const inferredScope = scope || (origin.startsWith('command line:') ? 'command'
+      : path && globalPaths.read.includes(path) ? 'global' : path && /\.git[/\\]config$/.test(path) ? 'local' : 'system');
+    return { key, value: value.join('\t'), scope: inferredScope, origin, path, active: true };
+  }).filter(Boolean);
+}
+
+/**
+ * Collect every place that sets the git identity
+ *
+ * Reports the values git uses in the current directory (with their scope and origin),
+ * identity environment variables, and global config files that git ignores because
+ * GIT_CONFIG_GLOBAL points elsewhere.
+ *
+ * @param {Object} options - Options
+ * @param {boolean} options.verbose - Enable verbose logging
+ * @param {Object} options.logger - Custom logger
+ * @returns {Promise<{globalPaths: Object, sources: Array<{key: string, value: string, scope: string, origin: string, path: string|null, active: boolean}>}>}
+ */
+export async function inspectGitIdentity(options = {}) {
+  const { verbose = false, logger = console } = options;
+  const log = createDefaultLogger({ verbose, logger });
+  const globalPaths = getGlobalGitConfigPaths();
+
+  log.debug(() => `GIT_CONFIG_GLOBAL: ${process.env.GIT_CONFIG_GLOBAL || '(not set)'}`);
+  log.debug(() => `Global git config files read by git: ${globalPaths.read.join(', ')}`);
+  log.debug(() => `Global git config file written by git: ${globalPaths.write}`);
+
+  const sources = [];
+  for (const key of identityKeys) {
+    sources.push(...await getActiveConfigValues(key, globalPaths));
+  }
+
+  for (const path of globalPaths.candidates) {
+    if (globalPaths.read.includes(path) || !existsSync(path)) continue;
+    for (const key of identityKeys) {
+      for (const value of await getConfigFileValues(path, key)) {
+        sources.push({ key, value, scope: 'global', origin: `file:${path}`, path, active: false });
+      }
+    }
+  }
+
+  for (const [name, key] of Object.entries(identityEnvironmentVariables)) {
+    if (process.env[name] !== undefined) {
+      sources.push({ key, value: process.env[name], scope: 'environment', origin: name, path: null, active: true });
+    }
+  }
+
+  for (const source of sources) {
+    log.debug(() => `Git identity source: ${source.key} = ${source.value} (${source.scope}, ${source.origin}${source.active ? '' : ', not read by git'})`);
+  }
+
+  return { globalPaths, sources };
+}
+
+const overridingScopes = {
+  global: ['local', 'worktree', 'command', 'environment'],
+  local: ['worktree', 'command', 'environment']
+};
+
+/**
+ * Compare the collected identity sources with the GitHub account
+ *
+ * @param {Array} sources - Sources from inspectGitIdentity
+ * @param {{username: string, email: string}} identity - Expected identity
+ * @param {Object} options - Options
+ * @param {string} options.scope - 'global' or 'local' (default: 'global')
+ * @returns {{mismatches: Array, missing: string[], overrides: Array}} Values that differ in the
+ *   selected scope (including files git ignores), keys missing from the selected scope, and
+ *   differing values with higher precedence than the selected scope
+ */
+export function findGitIdentityMismatches(sources, identity, options = {}) {
+  const { scope = 'global' } = options;
+  const expected = { 'user.name': identity.username, 'user.email': identity.email };
+  const differs = (source) => source.value !== expected[source.key];
+  const inScope = sources.filter((source) => source.scope === scope);
+
+  return {
+    mismatches: inScope.filter(differs),
+    missing: identityKeys.filter((key) => !inScope.some((source) => source.key === key && source.active)),
+    overrides: sources.filter((source) => overridingScopes[scope]?.includes(source.scope) && differs(source))
+  };
+}
+
+/**
+ * Describe where an identity value comes from, for user-facing output
+ *
+ * @param {Object} source - A source from inspectGitIdentity
+ * @returns {string}
+ */
+export function describeGitIdentitySource(source) {
+  if (source.scope === 'environment') return `environment variable ${source.origin}`;
+  if (source.scope === 'command') return 'command-line configuration (GIT_CONFIG_COUNT/GIT_CONFIG_PARAMETERS)';
+  const where = source.path || source.origin;
+  if (source.active) return `${where} (${source.scope})`;
+  return `${where} (not read by git while GIT_CONFIG_GLOBAL=${process.env.GIT_CONFIG_GLOBAL})`;
+}
+
+async function getConfigOrigin(scope) {
+  const result = await execCommand('git', ['config', scopeFlagFor(scope), '--show-origin', '--get', 'user.name']);
+  if (result.exitCode !== 0) return null;
+  const origin = result.stdout.split('\t')[0];
+  return origin.startsWith('file:') ? parseOrigin(origin) : null;
+}
+
 /**
  * Setup git identity based on GitHub user
+ *
+ * Existing identity values that differ from the GitHub account are reported and replaced:
+ * the selected scope and, for the global scope, every global config file that still carries
+ * an identity (including files hidden by GIT_CONFIG_GLOBAL).
  *
  * @param {Object} options - Options
  * @param {string} options.hostname - GitHub hostname (defaults to gh's API host without authOptions)
@@ -482,7 +746,7 @@ export async function getGitConfig(key, options = {}) {
  * @param {boolean} options.dryRun - Dry run mode (default: false)
  * @param {boolean} options.verbose - Enable verbose logging (default: false)
  * @param {Object} options.logger - Custom logger (default: console)
- * @returns {Promise<{username: string, email: string}>} Configured identity
+ * @returns {Promise<{username: string, email: string, configFile: string|null, updatedFiles: string[]}>} Configured identity
  */
 export async function setupGitIdentity(options = {}) {
   const {
@@ -521,26 +785,76 @@ export async function setupGitIdentity(options = {}) {
     identity = await getGitHubUserInfo(userInfoOptions);
   }
   const { username, email } = identity;
+  const expected = { 'user.name': username, 'user.email': email };
 
   log(() => `  GitHub user: ${username}`);
   log(() => `  GitHub email: ${email}`);
+
+  const { globalPaths, sources } = await inspectGitIdentity({ verbose, logger });
+  const { mismatches, missing, overrides } = findGitIdentityMismatches(sources, identity, { scope });
+
+  if (mismatches.length > 0) {
+    log(() => '\nExisting git identity does not match the GitHub account:');
+    for (const source of mismatches) {
+      log(() => `  ${source.key} is "${source.value}" in ${describeGitIdentitySource(source)}, expected "${expected[source.key]}"`);
+    }
+    log(() => '  Reconfiguring to match the GitHub account...');
+  }
+
+  // The file git reads for the selected scope, plus other global files that carry a stale identity.
+  const writeKeys = unique([...missing, ...mismatches.filter((source) => source.active).map((source) => source.key)]);
+  const staleFiles = new Map();
+  for (const source of mismatches) {
+    if (scope === 'global' && source.path && source.path !== globalPaths.write) {
+      staleFiles.set(source.path, unique([...(staleFiles.get(source.path) || []), source.key]));
+    }
+  }
 
   if (dryRun) {
     log(() => 'DRY MODE: Would configure the following:');
     log(() => `  git config --${scope} user.name "${username}"`);
     log(() => `  git config --${scope} user.email "${email}"`);
-    return { username, email };
+    for (const [file, keys] of staleFiles) {
+      for (const key of keys) {
+        log(() => `  git config --file ${file} --replace-all ${key} "${expected[key]}"`);
+      }
+    }
+    reportOverrides(log, overrides, expected);
+    return { username, email, configFile: null, updatedFiles: [] };
   }
 
-  // Set git config
-  log(() => `\nConfiguring git (${scope})...`);
+  const updatedFiles = [];
+  if (writeKeys.length === 0 && staleFiles.size === 0) {
+    log(() => `\nGit identity (${scope}) already matches the GitHub account.`);
+  } else {
+    log(() => `\nConfiguring git (${scope})...`);
+    for (const key of identityKeys.filter((name) => writeKeys.includes(name))) {
+      await setGitConfig(key, expected[key], { scope, verbose, logger });
+    }
+    for (const [file, keys] of staleFiles) {
+      try {
+        for (const key of keys) {
+          await setGitConfig(key, expected[key], { file, verbose, logger });
+        }
+        updatedFiles.push(file);
+        log(() => `  Updated stale identity in ${file}`);
+      } catch (error) {
+        log(() => `  Could not update stale identity in ${file}: ${error.message}`);
+      }
+    }
+    log(() => '  Git identity configured successfully!');
+  }
 
-  await setGitConfig('user.name', username, { scope, verbose, logger });
-  await setGitConfig('user.email', email, { scope, verbose, logger });
+  reportOverrides(log, overrides, expected);
 
-  log(() => '  Git identity configured successfully!');
+  const configFile = await getConfigOrigin(scope);
+  return { username, email, configFile, updatedFiles };
+}
 
-  return { username, email };
+function reportOverrides(log, overrides, expected) {
+  for (const source of overrides) {
+    log(() => `  Note: ${source.key} "${source.value}" from ${describeGitIdentitySource(source)} takes precedence here; expected "${expected[source.key]}"`);
+  }
 }
 
 /**
@@ -561,16 +875,246 @@ export async function verifyGitIdentity(options = {}) {
   return { username, email };
 }
 
+/**
+ * Check whether the git identity matches the authenticated GitHub account
+ *
+ * @param {Object} options - Options
+ * @param {string} options.scope - 'global' or 'local' (default: 'global')
+ * @param {string} options.hostname - GitHub hostname (defaults to gh's API host)
+ * @param {boolean} options.verbose - Enable verbose logging
+ * @param {Object} options.logger - Custom logger
+ * @returns {Promise<{github: {username: string, email: string|null}|null, githubError: string|null, sources: Array, mismatches: Array, missing: string[], overrides: Array, matches: boolean|null}>}
+ *   matches is null when the GitHub account could not be read
+ */
+export async function checkGitIdentity(options = {}) {
+  const { scope = 'global', hostname, verbose = false, logger = console } = options;
+  const { sources } = await inspectGitIdentity({ verbose, logger });
+
+  let github = null;
+  let githubError = null;
+  try {
+    const username = await getGitHubUsername({ hostname, verbose, logger });
+    let email = null;
+    try {
+      email = await getGitHubEmail({ hostname, verbose, logger });
+    } catch (error) {
+      githubError = error.message;
+    }
+    github = { username, email };
+  } catch (error) {
+    githubError = error.message;
+  }
+
+  if (!github) {
+    return { github, githubError, sources, mismatches: [], missing: [], overrides: [], matches: null };
+  }
+
+  // Without email access only user.name can be compared.
+  const relevant = github.email === null ? sources.filter((source) => source.key === 'user.name') : sources;
+  const result = findGitIdentityMismatches(relevant, github, { scope });
+  const missing = github.email === null ? result.missing.filter((key) => key === 'user.name') : result.missing;
+  const matches = result.mismatches.length === 0 && missing.length === 0 && result.overrides.length === 0;
+  return { github, githubError, sources, ...result, missing, matches };
+}
+
+/**
+ * List GitHub CLI accounts for a host
+ *
+ * @param {Object} options - Options
+ * @param {string} options.hostname - GitHub hostname (default: 'github.com')
+ * @param {boolean} options.verbose - Enable verbose logging
+ * @param {Object} options.logger - Custom logger
+ * @returns {Promise<Array<{host: string, login: string, active: boolean, tokenSource: string}>>}
+ */
+export async function listGhAccounts(options = {}) {
+  const { hostname = defaultAuthOptions.hostname, verbose = false, logger = console } = options;
+  const log = createDefaultLogger({ verbose, logger });
+
+  const args = ['auth', 'status', '--hostname', hostname, '--json', 'hosts'];
+  log.debug(() => `Running: gh ${args.join(' ')}`);
+  const result = await execCommand('gh', args);
+  try {
+    const hosts = JSON.parse(result.stdout).hosts || {};
+    return Object.values(hosts).flat()
+      .filter((account) => account.login && account.host === hostname)
+      .map(({ host, login, active, tokenSource }) => ({ host, login, active: Boolean(active), tokenSource: tokenSource || '' }));
+  } catch {
+    // gh releases before --json support print human-readable status only.
+  }
+
+  const textArgs = ['auth', 'status', '--hostname', hostname];
+  log.debug(() => `Running: gh ${textArgs.join(' ')}`);
+  const text = await execCommand('gh', textArgs);
+  const output = `${text.stdout}\n${text.stderr}`;
+  const accounts = [];
+  for (const match of output.matchAll(/(?:Logged in to|Failed to log in to) (\S+) (?:account|as|using token) (\S+?)(?: \(([^)]*)\))?$/gm)) {
+    if (match[1] === hostname) {
+      accounts.push({ host: match[1], login: match[2], active: accounts.length === 0, tokenSource: match[3] || '' });
+    }
+  }
+  return accounts;
+}
+
+function isEnvironmentTokenSource(tokenSource) {
+  return /^[A-Z][A-Z0-9_]*_TOKEN$/.test(tokenSource);
+}
+
+/**
+ * Log out of a GitHub CLI account locally (without revoking the token)
+ *
+ * @param {Object} options - Options
+ * @param {string} options.hostname - GitHub hostname (default: 'github.com')
+ * @param {string} options.user - Account to log out of
+ * @param {boolean} options.verbose - Enable verbose logging
+ * @param {Object} options.logger - Custom logger
+ * @returns {Promise<{success: boolean, error: string}>}
+ */
+export async function runGhAuthLogout(options = {}) {
+  const { hostname = defaultAuthOptions.hostname, user, verbose = false, logger = console } = options;
+  const log = createDefaultLogger({ verbose, logger });
+
+  // Recent gh releases revoke the OAuth token on logout, which would break other
+  // environments sharing it; reset only removes local state.
+  let args = ['auth', 'logout', '--hostname', hostname, ...(user ? ['--user', user] : []), '--no-revoke'];
+  for (const flag of ['--no-revoke', '--user']) {
+    log.debug(() => `Running: gh ${args.join(' ')}`);
+    const result = await execCommand('gh', args);
+    if (result.exitCode === 0) return { success: true, error: '' };
+    if (!result.stderr.includes(`unknown flag: ${flag}`)) return { success: false, error: result.stderr };
+    // Older gh: no token revocation, and a single account per host.
+    args = args.filter((arg, index) => arg !== flag && args[index - 1] !== flag);
+  }
+  log.debug(() => `Running: gh ${args.join(' ')}`);
+  const result = await execCommand('gh', args);
+  return { success: result.exitCode === 0, error: result.stderr };
+}
+
+/**
+ * Reset to clean defaults: no GitHub CLI login, no GitHub CLI git credential helper and
+ * no git identity
+ *
+ * Logs out every GitHub CLI account on the host locally (tokens are not revoked), removes the
+ * credential helper entries written by `gh auth setup-git` from the global git config files,
+ * and removes user.name/user.email from the selected scope (for the global scope, from every
+ * global config file, including files hidden by GIT_CONFIG_GLOBAL).
+ *
+ * @param {Object} options - Options
+ * @param {string} options.hostname - GitHub hostname (default: 'github.com')
+ * @param {string} options.scope - 'global' or 'local' (default: 'global')
+ * @param {boolean} options.dryRun - Only report what would be done (default: false)
+ * @param {boolean} options.verbose - Enable verbose logging
+ * @param {Object} options.logger - Custom logger
+ * @returns {Promise<{loggedOut: string[], kept: Array<{login: string, reason: string}>, removed: string[], failures: string[]}>}
+ */
+export async function resetConfiguration(options = {}) {
+  const {
+    hostname = defaultAuthOptions.hostname,
+    scope = 'global',
+    dryRun = false,
+    verbose = false,
+    logger = console
+  } = options;
+  const log = createDefaultLogger({ verbose, logger });
+  const summary = { loggedOut: [], kept: [], removed: [], failures: [] };
+  const would = dryRun ? 'Would remove' : 'Removed';
+
+  log(() => `\nGitHub CLI accounts (${hostname}):`);
+  const accounts = await listGhAccounts({ hostname, verbose, logger });
+  if (accounts.length === 0) log(() => '  No accounts are logged in.');
+  for (const account of accounts) {
+    if (isEnvironmentTokenSource(account.tokenSource)) {
+      const reason = `provided by the ${account.tokenSource} environment variable; unset it to remove this credential`;
+      summary.kept.push({ login: account.login, reason });
+      log(() => `  ${account.login}: ${reason}`);
+      continue;
+    }
+    if (dryRun) {
+      log(() => `  Would log out ${account.login}`);
+      continue;
+    }
+    const result = await runGhAuthLogout({ hostname, user: account.login, verbose, logger });
+    if (result.success) {
+      summary.loggedOut.push(account.login);
+      log(() => `  Logged out ${account.login}`);
+    } else {
+      summary.failures.push(`gh auth logout --hostname ${hostname} --user ${account.login}: ${result.error}`);
+      log(() => `  Could not log out ${account.login}: ${result.error}`);
+    }
+  }
+
+  const globalPaths = getGlobalGitConfigPaths();
+  const globalFiles = globalPaths.candidates.filter((path) => existsSync(path));
+  const remove = async (key, file, label) => {
+    if (dryRun) {
+      log(() => `  ${would} ${label} from ${file}`);
+      return;
+    }
+    try {
+      await unsetGitConfig(key, file === 'local' ? { scope: 'local', verbose, logger } : { file, verbose, logger });
+      summary.removed.push(`${key} (${file})`);
+      log(() => `  ${would} ${label} from ${file}`);
+    } catch (error) {
+      summary.failures.push(error.message);
+      log(() => `  ${error.message}`);
+    }
+  };
+
+  log(() => '\nGit credential helper:');
+  const helperHosts = unique([hostname, ...(hostname === 'github.com' ? ['gist.github.com'] : [])]);
+  let helperFound = false;
+  for (const file of globalFiles) {
+    for (const host of helperHosts) {
+      const key = `credential.https://${host}.helper`;
+      const values = await getConfigFileValues(file, key);
+      if (values.length === 0) continue;
+      helperFound = true;
+      if (values.every((value) => ghCredentialHelperPattern.test(value))) {
+        await remove(key, file, `GitHub CLI credential helper for https://${host}`);
+      } else {
+        log(() => `  Kept ${key} in ${file}: it contains helpers not written by gh auth setup-git`);
+      }
+    }
+  }
+  if (!helperFound) log(() => '  No GitHub CLI credential helper is configured.');
+
+  log(() => `\nGit identity (${scope}):`);
+  const identityFiles = scope === 'local' ? ['local'] : globalFiles;
+  let identityFound = false;
+  for (const file of identityFiles) {
+    for (const key of identityKeys) {
+      const values = file === 'local'
+        ? [await getGitConfig(key, { scope: 'local', verbose, logger })].filter((value) => value !== null)
+        : await getConfigFileValues(file, key);
+      if (values.length === 0) continue;
+      identityFound = true;
+      await remove(key, file === 'local' ? 'local' : file, `${key} "${values.join('", "')}"`);
+    }
+  }
+  if (!identityFound) log(() => '  No git identity is configured.');
+
+  return summary;
+}
+
 export default {
   defaultAuthOptions,
+  identityKeys,
   isGhAuthenticated,
   runGhAuthLogin,
+  runGhAuthLogout,
   runGhAuthSetupGit,
+  listGhAccounts,
   getGitHubUsername,
   getGitHubEmail,
   getGitHubUserInfo,
+  getGlobalGitConfigPaths,
   setGitConfig,
+  unsetGitConfig,
   getGitConfig,
+  inspectGitIdentity,
+  findGitIdentityMismatches,
+  describeGitIdentitySource,
   setupGitIdentity,
-  verifyGitIdentity
+  verifyGitIdentity,
+  checkGitIdentity,
+  resetConfiguration
 };

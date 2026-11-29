@@ -8,7 +8,18 @@
 
 import { readFileSync } from 'node:fs';
 import { makeConfig } from 'lino-arguments';
-import { setupGitIdentity, isGhAuthenticated, runGhAuthLogin, runGhAuthSetupGit, verifyGitIdentity, defaultAuthOptions } from './index.js';
+import {
+  setupGitIdentity,
+  isGhAuthenticated,
+  runGhAuthLogin,
+  runGhAuthSetupGit,
+  verifyGitIdentity,
+  checkGitIdentity,
+  describeGitIdentitySource,
+  getGlobalGitConfigPaths,
+  resetConfiguration,
+  defaultAuthOptions
+} from './index.js';
 
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
@@ -44,12 +55,18 @@ const config = makeConfig({
       })
       .option('verify', {
         type: 'boolean',
-        description: 'Verify current git identity configuration',
+        description: 'Verify that the git identity matches the authenticated GitHub account (exits with 1 on mismatch)',
         default: false
       })
       .option('repair', {
+        alias: 'refresh',
         type: 'boolean',
-        description: 'Repair git identity configuration without triggering login (requires existing authentication)',
+        description: 'Repair (refresh) git identity configuration to match the GitHub account without triggering login (requires existing authentication)',
+        default: false
+      })
+      .option('reset', {
+        type: 'boolean',
+        description: 'Reset to clean defaults: log out of GitHub CLI locally, remove the gh git credential helper and the git identity',
         default: false
       })
       .option('auto-login', {
@@ -107,6 +124,11 @@ const config = makeConfig({
         if (argv.global && argv.local) {
           throw new Error('Arguments global and local are mutually exclusive');
         }
+        // --verify, --repair and --reset are mutually exclusive
+        const modes = ['verify', 'repair', 'reset'].filter((mode) => argv[mode]);
+        if (modes.length > 1) {
+          throw new Error(`Arguments ${modes.join(' and ')} are mutually exclusive`);
+        }
         // --web and --with-token are mutually exclusive
         if (argv.web && argv.withToken) {
           throw new Error('Arguments web and with-token are mutually exclusive');
@@ -122,6 +144,9 @@ const config = makeConfig({
       .example('$0 --git-protocol ssh', 'Use SSH protocol for git operations')
       .example('$0 --with-token < token.txt', 'Authenticate using a token file')
       .example('$0 --repair', 'Repair git identity without triggering login')
+      .example('$0 --refresh', 'Same as --repair')
+      .example('$0 --reset', 'Log out and remove the git identity and gh credential helper')
+      .example('$0 --reset --dry-run', 'Show what --reset would remove')
       .example('$0 --no-auto-login', 'Require an existing login with email access')
       .help('h')
       .alias('h', 'help')
@@ -132,9 +157,11 @@ const config = makeConfig({
 /**
  * Run verification commands and display results
  * @param {string} scope - 'global' or 'local'
+ * @param {string} hostname - GitHub hostname
  * @param {boolean} verbose - Enable verbose logging
+ * @returns {Promise<boolean>} True if the git identity matches the GitHub account
  */
-async function runVerify(scope, verbose) {
+async function runVerify(scope, hostname, verbose) {
   const scopeFlag = scope === 'local' ? '--local' : '--global';
 
   console.log('Verifying git identity configuration...');
@@ -156,32 +183,93 @@ async function runVerify(scope, verbose) {
 
   console.log('');
 
+  const identity = await verifyGitIdentity({ scope, verbose });
+  const check = await checkGitIdentity({ scope, hostname, verbose });
+  const origin = (key) => {
+    const source = check.sources.filter((item) => item.key === key && item.scope === scope && item.active).at(-1);
+    return source ? `   (from ${source.path || source.origin})` : null;
+  };
+
   // 2. Get git config user.name
   console.log(`2. Git user.name (${scope}):`);
   console.log(`   $ git config ${scopeFlag} user.name`);
-
-  const identity = await verifyGitIdentity({ scope, verbose });
-
-  if (identity.username) {
-    console.log(`   ${identity.username}`);
-  } else {
-    console.log('   (not set)');
-  }
-
+  console.log(`   ${identity.username ?? '(not set)'}`);
+  if (identity.username && origin('user.name')) console.log(origin('user.name'));
   console.log('');
 
   // 3. Get git config user.email
   console.log(`3. Git user.email (${scope}):`);
   console.log(`   $ git config ${scopeFlag} user.email`);
+  console.log(`   ${identity.email ?? '(not set)'}`);
+  if (identity.email && origin('user.email')) console.log(origin('user.email'));
+  console.log('');
 
-  if (identity.email) {
-    console.log(`   ${identity.email}`);
-  } else {
-    console.log('   (not set)');
+  // 4. Compare with the GitHub account
+  console.log('4. Comparison with the GitHub account:');
+  if (scope === 'global') {
+    const paths = getGlobalGitConfigPaths();
+    console.log(`   Global git config: ${paths.read.join(', ')}${paths.override ? ' (GIT_CONFIG_GLOBAL)' : ''}`);
+  }
+  if (!check.github) {
+    console.log(`   Could not read the GitHub account: ${check.githubError}`);
+    const isSet = Boolean(identity.username && identity.email);
+    console.log('');
+    console.log(isSet
+      ? 'Verification complete (git identity is set, but could not be compared with GitHub).'
+      : 'Verification failed: git identity is not set.');
+    return isSet;
+  }
+
+  const expected = { 'user.name': check.github.username, 'user.email': check.github.email };
+  console.log(`   GitHub user:  ${check.github.username}`);
+  console.log(`   GitHub email: ${check.github.email ?? `(unavailable: ${check.githubError})`}`);
+  const sources = check.sources.filter((source) => expected[source.key] !== null);
+  for (const source of sources) {
+    const ok = source.value === expected[source.key];
+    console.log(`   ${ok ? '✓' : '✗'} ${source.key} "${source.value}" in ${describeGitIdentitySource(source)}`);
+  }
+  for (const key of check.missing) {
+    console.log(`   ✗ ${key} is not set (${scope})`);
   }
 
   console.log('');
-  console.log('Verification complete!');
+  if (check.matches) {
+    console.log('Verification complete! Git identity matches the GitHub account.');
+    return true;
+  }
+
+  const problems = check.mismatches.length + check.overrides.length;
+  console.log(`Verification failed: ${problems > 0 ? 'git identity does not match the GitHub account' : 'git identity is not set'}.`);
+  console.log(`Run gh-setup-git-identity --repair${scope === 'local' ? ' --local' : ''} to fix it.`);
+  if (check.overrides.length > 0) {
+    console.log('Values from the local repository, GIT_CONFIG_* or GIT_AUTHOR_*/GIT_COMMITTER_* take precedence and must be changed where they are set.');
+  }
+  return false;
+}
+
+/**
+ * Reset configuration to clean defaults and display results
+ * @param {string} scope - 'global' or 'local'
+ * @param {string} hostname - GitHub hostname
+ * @param {boolean} dryRun - Only show what would be done
+ * @param {boolean} verbose - Enable verbose logging
+ * @returns {Promise<boolean>} True if everything was reset
+ */
+async function runReset(scope, hostname, dryRun, verbose) {
+  console.log(dryRun ? 'DRY MODE - No actual changes will be made' : 'Resetting to clean defaults...');
+  const summary = await resetConfiguration({ scope, hostname, dryRun, verbose });
+
+  console.log('');
+  if (summary.failures.length > 0) {
+    console.log('Reset finished with errors:');
+    for (const failure of summary.failures) console.log(`  ${failure}`);
+    return false;
+  }
+  console.log(dryRun ? 'Dry run complete.' : 'Reset complete!');
+  if (!dryRun) {
+    console.log('Run gh-setup-git-identity to log in and configure git again.');
+  }
+  return true;
 }
 
 /**
@@ -194,8 +282,14 @@ async function main() {
 
     // Handle --verify mode
     if (config.verify) {
-      await runVerify(scope, config.verbose);
-      process.exit(0);
+      const verified = await runVerify(scope, config.hostname, config.verbose);
+      process.exit(verified ? 0 : 1);
+    }
+
+    // Handle --reset mode
+    if (config.reset) {
+      const reset = await runReset(scope, config.hostname, config.dryRun, config.verbose);
+      process.exit(reset ? 0 : 1);
     }
 
     const authenticated = await isGhAuthenticated({ hostname: config.hostname, verbose: config.verbose });
@@ -296,12 +390,16 @@ async function main() {
     console.log(`    user.name:  ${result.username}`);
     console.log(`    user.email: ${result.email}`);
     console.log(`  Scope: ${scope === 'global' ? 'global (--global)' : 'local (--local)'}`);
+    if (result.configFile) {
+      console.log(`  Config file: ${result.configFile}`);
+    }
 
     if (!options.dryRun) {
       console.log('');
       console.log('Git identity setup complete!');
       console.log('');
       console.log('You can verify your configuration with:');
+      console.log(`  gh-setup-git-identity --verify${scope === 'local' ? ' --local' : ''}`);
       console.log('  gh auth status');
       console.log(`  git config ${scope === 'global' ? '--global' : '--local'} user.name`);
       console.log(`  git config ${scope === 'global' ? '--global' : '--local'} user.email`);
