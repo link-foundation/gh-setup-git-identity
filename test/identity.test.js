@@ -168,10 +168,10 @@ test('Dry run reports stale files without changing them', () => {
   assert.deepEqual(configCalls(result.calls), []);
 });
 
-test('A global config that cannot be replaced (single-file bind mount) is rewritten in place', () => {
+for (const message of ['Device or resource busy', 'Resource busy']) test(`A global config that cannot be replaced (single-file bind mount, "${message}") is rewritten in place`, () => {
   const result = runCliWithMockAuth('healthy', [], {
     realGit: true,
-    env: { MOCK_GIT_BUSY: '1' },
+    env: { MOCK_GIT_BUSY: '1', MOCK_GIT_BUSY_MESSAGE: message },
     files: { '.gitconfig': staleIdentity },
     setup: ({ home }) => statSync(join(home, '.gitconfig')).ino,
     inspect: ({ home, read }) => ({

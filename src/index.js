@@ -470,8 +470,9 @@ function scopeFlagFor(scope) {
   return scope === 'local' ? '--local' : '--global';
 }
 
+// glibc says "Device or resource busy", musl (e.g. Alpine) says "Resource busy".
 function isBusyError(stderr) {
-  return /Device or resource busy/i.test(stderr);
+  return /(?:Device or )?resource busy|\bEBUSY\b/i.test(stderr);
 }
 
 function writeFailureHint(stderr, path) {

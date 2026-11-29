@@ -1,0 +1,7 @@
+error: could not write config file /root/.gitconfig: Resource busy
+exit code: 4
+--- workaround: mount a directory and point GIT_CONFIG_GLOBAL at a file inside it
+exit code: 0
+[user]
+	name = new-account
+	email = previous@example.test

@@ -50,7 +50,7 @@ case "$name:$1:$2" in
     if [ "$MOCK_GIT_BUSY" = 1 ]; then
       git config --global --replace-all credential.https://github.com.helper '' &&
         git config --global --add credential.https://github.com.helper '!/usr/bin/gh auth git-credential' ||
-        { echo 'failed to set up git credential helper: failed to run git: error: could not write config file: Device or resource busy' >&2; exit 1; }
+        { echo "failed to set up git credential helper: failed to run git: error: could not write config file: \${MOCK_GIT_BUSY_MESSAGE:-Device or resource busy}" >&2; exit 1; }
     fi ;;
   gh:api:user)
     if [ -e "$MOCK_LOGIN" ]; then echo new-account; else echo old-account; fi ;;
@@ -82,7 +82,7 @@ const realGitWrapper = `#!/bin/sh
 printf 'git %s\\n' "$*" >> "$MOCK_CALLS"
 if [ "$MOCK_GIT_BUSY" = 1 ] && [ "$1" = config ] && [ "$2" = --global ] && [ -z "$GIT_CONFIG_GLOBAL" ]; then
   case " $* " in *' --replace-all '*|*' --add '*|*' --unset-all '*)
-    echo "error: could not write config file $HOME/.gitconfig: Device or resource busy" >&2
+    echo "error: could not write config file $HOME/.gitconfig: \${MOCK_GIT_BUSY_MESSAGE:-Device or resource busy}" >&2
     exit 4 ;;
   esac
 fi
