@@ -105,6 +105,8 @@ Git Identity Options:
   --repair, --refresh  Repair git identity without triggering login (requires existing auth)
   --reset              Reset to clean defaults: log out locally, remove gh credential helper and git identity
   --no-auto-login      Disable automatic login and re-login
+  --no-keyring-fix     Disable automatic headless KWallet configuration and unlock
+  --configure-kwallet-pam  Only configure system PAM rules for KWallet
   --verbose, -v        Enable verbose output
 
 GitHub Authentication Options:
@@ -317,6 +319,16 @@ gh-setup-git-identity --no-auto-login
 ```
 
 Use `--dry-run` to preview identity changes with an existing login. It skips login and Git configuration writes.
+### Headless Linux and KWallet
+
+On SSH and TTY sessions without X11 or Wayland, the CLI checks the selected host in `gh/hosts.yml` before invoking `gh`. An active inline token or a matching environment token bypasses the check. For a keyring login it uses `dbus-send` to check the session bus, Secret Service owner and default collection lock. Run `gh-setup-git-identity --verify --verbose` for diagnostics. Verification and dry runs leave KWallet and PAM unchanged.
+
+When KWallet is locked or unavailable, setup and `--repair` automatically enable the Secret Service API in `~/.config/kwalletrc`. They add a headless-only Qt and PAM initialization block to `~/.profile` and `~/.bashrc`. The CLI configures the installed KWallet PAM module for password logins in the existing `/etc/pam.d/sshd`, `login` and `su` stacks. This affects all users of those services. It tries direct writes and then noninteractive `sudo -n`. If permission is denied, run `sudo gh-setup-git-identity --configure-kwallet-pam` to apply only the system changes. Run identity setup as your usual user.
+
+The CLI completes a pending `pam_kwallet_init`, starts a missing daemon with `QT_QPA_PLATFORM=offscreen`, and requests a noninteractive unlock over D-Bus. It checks the resulting lock state before using saved credentials. A password login with a matching wallet password can unlock the wallet through PAM. If the current session has no PAM unlock material (for example, SSH using only a key) and KWallet requires a password, start a new password login after PAM setup or unlock the wallet on the desktop. The tool cannot recover a previous login password.
+
+Use `--no-keyring-fix` to skip automatic changes and unlocking independently of `--no-auto-login`. A detected lock stops setup without starting GitHub login. If a probe is inconclusive or the service stops responding later, a 15-second deadline on `gh auth status` prevents an indefinite wait.
+
 
 ## Library Usage
 
@@ -514,6 +526,7 @@ For a detailed case study of this issue, see [docs/case-studies/issue-26/](./doc
 - `GH_SETUP_GIT_IDENTITY_GLOBAL` - Set global config (default: `true`)
 - `GH_SETUP_GIT_IDENTITY_LOCAL` - Set local config (default: `false`)
 - `GH_SETUP_GIT_IDENTITY_DRY_RUN` - Enable dry run mode (default: `false`)
+- `GH_SETUP_GIT_IDENTITY_NO_KEYRING_FIX` - Disable automatic KWallet setup and unlock (default: `false`)
 - `GH_SETUP_GIT_IDENTITY_VERBOSE` - Enable verbose output (default: `false`)
 
 #### GitHub Authentication Options
@@ -542,9 +555,12 @@ bun test
 gh-setup-git-identity/
 ├── src/
 │   ├── index.js          # Core library
+│   ├── keyring.js        # Headless Secret Service checks and unlock
+│   ├── kwallet-config.js # User and PAM configuration
 │   └── cli.js            # CLI interface
 ├── test/
 │   ├── index.test.js     # Library tests
+│   ├── keyring.test.js   # Headless KWallet regression tests
 │   ├── cli.test.js       # CLI tests
 │   ├── identity.test.js  # Identity mismatch, verify and reset tests
 │   └── helpers/          # Mock gh/git runner
