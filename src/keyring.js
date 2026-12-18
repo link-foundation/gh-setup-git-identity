@@ -61,7 +61,7 @@ async function startDaemon() {
   console.warn('Could not start ksecretd, kwalletd6 or kwalletd5.');
 }
 
-async function unlock(state) {
+export async function unlock(state) {
   process.env.QT_QPA_PLATFORM = 'offscreen';
   // A PAM-started daemon is already waiting for its environment. Give it
   // priority over a new instance, which would have no login password.

@@ -99,7 +99,7 @@ exec ${JSON.stringify(realGitPath)} "$@"
  * @param {string[]} options.entrypoint - Command (default: the CLI)
  * @param {boolean} options.realGit - Use the real git with an isolated HOME instead of the git mock
  * @param {Object<string, string>} options.files - Files to create, relative to HOME
- * @param {Function} options.setup - Called with ({ cwd, home, git }) before the run
+ * @param {Function} options.setup - Called with ({ cwd, home, git, bin }) before the run
  * @param {Function} options.inspect - Called with ({ cwd, home, git, read }) after the run
  */
 export function runCliWithMockAuth(scenario, args = [], options = {}) {
@@ -135,7 +135,7 @@ export function runCliWithMockAuth(scenario, args = [], options = {}) {
       ...Object.fromEntries(Object.entries(env).map(([key, value]) => [key, expand(value)]))
     };
     const git = (...gitArgs) => execFileSync(realGitPath, gitArgs, { cwd, env: runEnv, encoding: 'utf8' }).trim();
-    const prepared = setup?.({ cwd, home, git });
+    const prepared = setup?.({ cwd, home, git, bin });
     const result = spawnSync(process.execPath, [...entrypoint, ...args], {
       cwd,
       encoding: 'utf8',

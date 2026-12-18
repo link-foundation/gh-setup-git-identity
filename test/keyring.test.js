@@ -1,0 +1,204 @@
+import { test, assert } from 'test-anywhere';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { usesKeyring } from '../src/keyring.js';
+import { configurePam, enableSecretService, pamEdits } from '../src/kwallet-config.js';
+import { cliPath, configCalls, loginCalls, runCliWithMockAuth } from './helpers/mock-cli.js';
+
+test('keyring storage is scoped to the requested host and active account', () => {
+  const hosts = `github.com:
+  user: me
+  users:
+    other:
+      oauth_token: inline
+    me:
+work.example:
+  oauth_token: inline
+`;
+  assert.equal(usesKeyring(hosts, 'GITHUB.com'), true);
+  assert.equal(usesKeyring(hosts.replace('user: me', 'user: other'), 'github.com'), false);
+  assert.equal(usesKeyring(hosts, 'work.example'), false);
+  assert.equal(usesKeyring(hosts, 'missing.example'), false);
+});
+
+test('enabling the API preserves unrelated keys, sections and comments', () => {
+  const text = '[Wallet]\napiEnabled=false\n[org.freedesktop.secrets]\n# keep\napiEnabled = false\n[Other]\nkey=value';
+  const enabled = enableSecretService(text);
+  assert.equal(enabled, text.replace('apiEnabled = false', 'apiEnabled=true'));
+  assert.equal(enableSecretService(enabled), enabled);
+  assert.equal(enableSecretService(''), '[org.freedesktop.secrets]\napiEnabled=true\n');
+});
+
+test('PAM rules are idempotent and only missing flags are added', () => {
+  const rules = 'auth optional pam_kwallet6.so\n-session optional pam_kwallet6.so auto_start force_run';
+  assert.deepEqual(pamEdits(rules, 'pam_kwallet6.so'), []);
+  assert.equal(pamEdits(rules.replace('force_run', '# force_run'), 'pam_kwallet6.so').length, 1);
+});
+
+test('PAM escalates only with noninteractive sudo and gives recovery instructions on denial', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wallet-pam-'));
+  try {
+    writeFileSync(join(dir, 'sshd'), '@include common-auth\n');
+    for (const allow of [false, true]) {
+      const calls = [];
+      const warnings = [];
+      const ok = configurePam({
+        dir, module: 'pam_kwallet6.so', log: () => {}, warn: (msg) => warnings.push(msg),
+        execute(command, args) {
+          calls.push([command, ...args]);
+          return allow && command === '/usr/bin/sudo';
+        }
+      });
+      assert.equal(ok, allow);
+      assert.deepEqual(calls[1], ['/usr/bin/sudo', '-n', 'true']);
+      if (allow) {
+        assert.deepEqual(calls[2], ['/usr/bin/sudo', '-n', ...calls[0]]);
+        assert.equal(warnings.length, 0);
+      } else {
+        assert.equal(calls.length, 2);
+        assert.ok(warnings[0].includes('sshd') && warnings[0].includes('sudo gh-setup-git-identity'));
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const dbus = `#!/bin/sh
+echo "dbus-send $*" >> "$MOCK_CALLS"
+case "$*" in
+  *ListNames*)
+    if [ "$WALLET" != stopped ] || [ -e "$HOME/started" ]; then
+      echo 'string "org.kde.kwalletd6" string "org.freedesktop.secrets"'
+    else
+      echo 'string "org.freedesktop.DBus"'
+    fi ;;
+  *GetNameOwner*) echo 'string ":1.43"' ;;
+  *ReadAlias*)
+    [ "$WALLET" != stuck ] || exit 1
+    echo 'object path "/org/freedesktop/secrets/collection/kdewallet"' ;;
+  *Properties.Get*)
+    if [ "$WALLET" = open ] || [ -e "$HOME/open" ]; then echo 'variant boolean false'
+    else echo 'variant boolean true'; fi ;;
+  *Unlock*)
+    if [ "$WALLET" != refused ]; then touch "$HOME/open"; fi ;;
+  *) exit 1 ;;
+esac
+`;
+
+const preload = fileURLToPath(new URL('./helpers/mock-kwallet.js', import.meta.url));
+const hosts = 'github.com:\n  user: me\n';
+function runWallet(wallet, args = [], env = {}, files = {}) {
+  return runCliWithMockAuth('healthy', args, {
+    entrypoint: ['--preload', preload, cliPath],
+    env: {
+      DISPLAY: '', WAYLAND_DISPLAY: '', DBUS_SESSION_BUS_ADDRESS: 'unix:path=<home>/bus',
+      PAM_KWALLET5_LOGIN: '', XDG_DATA_HOME: '<home>/.local/share', WALLET: wallet, ...env
+    },
+    files: {
+      '.config/gh/hosts.yml': hosts,
+      '.local/share/kwalletd/kdewallet.kwl': 'saved wallet',
+      '.profile': '# keep',
+      'pam.d/sshd': '@include common-auth\n',
+      'pam.d/login': '@include common-auth\n',
+      'pam.d/su': 'auth optional pam_kwallet5.so\nsession optional pam_kwallet5.so auto_start\n',
+      ...files
+    },
+    setup({ home, bin }) {
+      writeFileSync(join(bin, 'dbus-send'), dbus, { mode: 0o755 });
+      writeFileSync(join(bin, 'ksecretd'), `#!/bin/sh
+echo "ksecretd $QT_QPA_PLATFORM" >> "$MOCK_CALLS"
+touch "$HOME/started"
+`, { mode: 0o755 });
+      writeFileSync(join(home, 'pam_kwallet_init'), `#!/bin/sh
+echo "pam_kwallet_init $QT_QPA_PLATFORM" >> "$MOCK_CALLS"
+touch "$HOME/open"
+`, { mode: 0o755 });
+    },
+    inspect({ read }) {
+      return ['.config/gh/hosts.yml', '.local/share/kwalletd/kdewallet.kwl', '.profile', '.bashrc',
+        '.config/kwalletrc', 'pam.d/sshd', 'pam.d/login', 'pam.d/su'].map(read);
+    }
+  });
+}
+
+if (process.platform === 'linux' && process.versions.bun) {
+  test('setup and repair start the daemon offscreen, unlock and recheck before gh', () => {
+    for (const args of [[], ['--repair']]) {
+      const { calls, status, inspected, stderr } = runWallet('stopped', args);
+      assert.equal(status, 0, stderr);
+      const start = calls.indexOf('ksecretd offscreen');
+      const unlock = calls.findIndex((call) => call.includes('.Unlock array:objpath:'));
+      const check = calls.findLastIndex((call) => call.includes('.Properties.Get'));
+      const gh = calls.findIndex((call) => call.startsWith('gh '));
+      assert.ok(start > 0 && start < unlock && unlock < check && check < gh, calls.join('\n'));
+      assert.deepEqual(loginCalls(calls), []);
+      assert.equal(configCalls(calls).length, 2);
+      assert.deepEqual(inspected.slice(0, 2), [hosts, 'saved wallet']);
+      assert.ok(inspected[2].startsWith('# keep\n'));
+      for (const profile of inspected.slice(2, 4)) {
+        assert.ok(profile.includes('export QT_QPA_PLATFORM=offscreen') && profile.includes('/usr/lib/pam_kwallet_init'));
+      }
+      assert.equal(inspected[4], '[org.freedesktop.secrets]\napiEnabled=true\n');
+      for (const stack of inspected.slice(5)) {
+        assert.equal(stack.match(/pam_kwallet5.so/g).length, 2);
+        assert.ok(stack.includes('auto_start') && stack.includes('force_run'));
+      }
+    }
+  });
+
+  test('PAM initialization can unlock the wallet without another daemon or D-Bus prompt', () => {
+    const { status, stderr, calls } = runWallet('locked', [], { PAM_KWALLET5_LOGIN: '<home>/socket' });
+    assert.equal(status, 0, stderr);
+    assert.ok(calls.includes('pam_kwallet_init offscreen'));
+    assert.ok(!calls.some((call) => call.includes('.Unlock') || call.startsWith('ksecretd')));
+  });
+
+  test('verify, dry run and both opt-outs inspect a locked wallet without writes or gh', () => {
+    for (const [args, env] of [[['--verify']], [['--dry-run']], [['--no-keyring-fix']],
+      [[], { GH_SETUP_GIT_IDENTITY_NO_KEYRING_FIX: 'true' }]]) {
+      const { calls, inspected, stdout } = runWallet('locked', args, env);
+      assert.ok(stdout.includes('locked'), stdout);
+      assert.ok(calls.some((call) => call.includes('Properties.Get')));
+      assert.ok(!calls.some((call) => /^(gh |ksecretd|pam_kwallet_init)|\.Unlock/.test(call)));
+      assert.deepEqual(inspected.slice(2, 6), ['# keep', null, null, '@include common-auth\n']);
+    }
+  });
+
+  test('an unresponsive service or refused unlock never leads to gh login', () => {
+    for (const state of ['refused', 'stuck']) {
+      const { status, calls, stderr } = runWallet(state);
+      assert.equal(status, 1);
+      assert.ok(stderr.includes('left intact'));
+      assert.ok(!calls.some((call) => call.startsWith('gh ')));
+    }
+  });
+
+  test('a healthy wallet needs no repair, inline and environment tokens bypass probing', () => {
+    const open = runWallet('open', ['--dry-run']);
+    assert.ok(open.stdout.includes('unlocked'));
+    assert.equal(open.status, 0, open.stderr);
+    assert.equal(open.inspected[4], null);
+    for (const [env, files] of [[{ GH_TOKEN: 'override' }], [{ GITHUB_TOKEN: 'override' }],
+      [{ DISPLAY: ':1' }], [{}, { '.config/gh/hosts.yml': hosts + '  oauth_token: inline\n' }]]) {
+      const { calls, status } = runWallet('locked', [], env, files);
+      assert.equal(status, 0);
+      assert.ok(calls[0].startsWith('gh auth status'));
+    }
+  });
+}
+
+test('last-resort status deadline terminates a stuck gh without treating it as signed out', () => {
+  const url = new URL('../src/index.js', import.meta.url).href;
+  const result = runCliWithMockAuth('healthy', [], {
+    entrypoint: ['--eval', `import { isGhAuthenticated } from '${url}';
+      await isGhAuthenticated({ timeoutMs: 100 });`],
+    setup({ bin }) {
+      writeFileSync(join(bin, 'gh'), '#!/bin/sh\nexec sleep 2\n', { mode: 0o755 });
+    }
+  });
+  assert.equal(result.status, 1);
+  assert.ok(result.stderr.includes('gh auth status timed out'), result.stderr);
+});
