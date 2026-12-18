@@ -1,5 +1,5 @@
 import { test, assert } from 'test-anywhere';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -70,17 +70,26 @@ const dbus = `#!/bin/sh
 echo "dbus-send $*" >> "$MOCK_CALLS"
 case "$*" in
   *ListNames*)
+    if [ "$WALLET" = pending ] && [ ! -e "$HOME/ready" ]; then
+      [ ! -e "$HOME/open" ] || touch "$HOME/ready"
+      echo 'string "org.freedesktop.DBus"'
+      exit 0
+    fi
+    [ "$WALLET" != inconclusive ] || exit 1
     if [ "$WALLET" != stopped ] || [ -e "$HOME/started" ]; then
       echo 'string "org.kde.kwalletd6" string "org.freedesktop.secrets"'
     else
       echo 'string "org.freedesktop.DBus"'
     fi ;;
+  *GetNameOwner*kwalletd6*)
+    if [ "$WALLET" = foreign ]; then echo 'string ":1.99"'
+    else echo 'string ":1.43"'; fi ;;
   *GetNameOwner*) echo 'string ":1.43"' ;;
   *ReadAlias*)
     [ "$WALLET" != stuck ] || exit 1
     echo 'object path "/org/freedesktop/secrets/collection/kdewallet"' ;;
   *Properties.Get*)
-    if [ "$WALLET" = open ] || [ -e "$HOME/open" ]; then echo 'variant boolean false'
+    if [ "$WALLET" = open ] || [ -e "$HOME/open" ] || { [ "$WALLET" = race ] && [ ! -e "$HOME/timed-out" ]; }; then echo 'variant boolean false'
     else echo 'variant boolean true'; fi ;;
   *Unlock*)
     if [ "$WALLET" != refused ]; then touch "$HOME/open"; fi ;;
@@ -107,6 +116,17 @@ function runWallet(wallet, args = [], env = {}, files = {}) {
       ...files
     },
     setup({ home, bin }) {
+      if (wallet === 'race') {
+        writeFileSync(join(bin, 'gh'), `#!/bin/sh
+if [ "$2" = status ] && [ ! -e "$HOME/timed-out" ]; then
+  touch "$HOME/timed-out"
+  echo 'gh auth status (stalled)' >> "$MOCK_CALLS"
+  exec sleep 2
+fi
+echo "gh $*" >> "$MOCK_CALLS"
+if [ "$1" = api ]; then echo fixture; fi
+`, { mode: 0o755 });
+      }
       writeFileSync(join(bin, 'dbus-send'), dbus, { mode: 0o755 });
       writeFileSync(join(bin, 'ksecretd'), `#!/bin/sh
 echo "ksecretd $QT_QPA_PLATFORM" >> "$MOCK_CALLS"
@@ -150,10 +170,31 @@ if (process.platform === 'linux' && process.versions.bun) {
   });
 
   test('PAM initialization can unlock the wallet without another daemon or D-Bus prompt', () => {
-    const { status, stderr, calls } = runWallet('locked', [], { PAM_KWALLET5_LOGIN: '<home>/socket' });
+    const { status, stderr, calls } = runWallet('pending', [], { PAM_KWALLET5_LOGIN: '<home>/socket' });
     assert.equal(status, 0, stderr);
     assert.ok(calls.includes('pam_kwallet_init offscreen'));
     assert.ok(!calls.some((call) => call.includes('.Unlock') || call.startsWith('ksecretd')));
+  });
+
+  test('a lock between preflight and status triggers one repair and retry', () => {
+    const { status, stderr, calls } = runWallet('race');
+    assert.equal(status, 0, stderr);
+    const stalled = calls.indexOf('gh auth status (stalled)');
+    const unlock = calls.findIndex((call) => call.includes('.Unlock'));
+    assert.ok(stalled > 0 && stalled < unlock && calls.indexOf('gh auth status --hostname github.com --active') > unlock);
+    assert.deepEqual(loginCalls(calls), []);
+  });
+
+  test('missing bus, inconclusive probes and a different provider never trigger speculative writes', () => {
+    const noBus = runWallet('locked', ['--dry-run'], { DBUS_SESSION_BUS_ADDRESS: '', XDG_RUNTIME_DIR: '<home>/run' });
+    assert.ok(noBus.stdout.includes('no session D-Bus address'));
+    assert.deepEqual(noBus.calls, []);
+    for (const state of ['foreign', 'inconclusive']) {
+      const { calls, inspected, status } = runWallet(state);
+      assert.equal(status, state === 'foreign' ? 1 : 0);
+      assert.ok(!calls.some((call) => call.includes('.Unlock')));
+      assert.deepEqual(inspected.slice(2, 6), ['# keep', null, null, '@include common-auth\n']);
+    }
   });
 
   test('verify, dry run and both opt-outs inspect a locked wallet without writes or gh', () => {

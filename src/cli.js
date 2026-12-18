@@ -312,7 +312,19 @@ async function main() {
       process.exit(reset ? 0 : 1);
     }
 
-    const authenticated = await isGhAuthenticated({ hostname: config.hostname, verbose: config.verbose });
+    const statusOptions = { hostname: config.hostname, verbose: config.verbose };
+    let authenticated;
+    try {
+      authenticated = await isGhAuthenticated(statusOptions);
+    } catch (error) {
+      // The service can lock after a successful probe. Only retry after a
+      // confirmed repair, never for a network timeout or a read-only run.
+      if (error.code !== 'ETIMEDOUT' || !keyring || !config.keyringFix || config.dryRun) throw error;
+      const retry = await prepareKeyring(config);
+      if (retry?.error) throw new Error(retry.error);
+      if (!retry?.repaired) throw error;
+      authenticated = await isGhAuthenticated(statusOptions);
+    }
     const skipAutoLogin = config.repair || !config.autoLogin || config.dryRun;
     const authOptions = {
       hostname: config.hostname,

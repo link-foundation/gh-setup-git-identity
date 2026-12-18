@@ -10,3 +10,13 @@ mock.module('../../src/kwallet-config.js', () => ({
   initScripts: [join(process.env.HOME, 'pam_kwallet_init')],
   configurePam: () => configure({ dir: join(process.env.HOME, 'pam.d'), module: 'pam_kwallet5.so' })
 }));
+
+// Keep the race regression fast without a production environment override.
+if (process.env.WALLET === 'race') {
+  const library = await import('../../src/index.js');
+  const status = library.isGhAuthenticated;
+  mock.module('../../src/index.js', () => ({
+    ...library,
+    isGhAuthenticated: (options) => status({ ...options, timeoutMs: 100 })
+  }));
+}

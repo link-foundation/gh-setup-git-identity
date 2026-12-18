@@ -51,16 +51,19 @@ function createDefaultLogger(options = {}) {
  */
 function execCommand(command, args = [], options = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: 'pipe', shell: false, ...options });
+    const { timeoutMs, ...spawnOptions } = options;
+    const child = spawn(command, args, { stdio: 'pipe', shell: false, ...spawnOptions });
 
     // A keyring can become unavailable between inspection and any gh call.
     // Keep interactive login outside this deadline.
-    const timer = command === 'gh' && setTimeout(() => {
+    const timer = command === 'gh' ? setTimeout(() => {
       child.kill('SIGKILL');
       child.stdout.destroy();
       child.stderr.destroy();
-      reject(new Error(`gh ${args.slice(0, 2).join(' ')} timed out. Check the session D-Bus and unlock the keyring, then retry.`));
-    }, options.timeoutMs ?? (args[1] === 'status' ? 15000 : 30000));
+      const error = new Error(`gh ${args.slice(0, 2).join(' ')} timed out. Check the session D-Bus and unlock the keyring, then retry.`);
+      error.code = 'ETIMEDOUT';
+      reject(error);
+    }, timeoutMs ?? (args[1] === 'status' ? 15000 : 30000)) : undefined;
 
     let stdout = '';
     let stderr = '';
@@ -293,6 +296,8 @@ export async function runGhAuthSetupGit(options = {}) {
  *
  * @param {Object} options - Options
  * @param {string} options.hostname - Check the active account for this host
+ * @param {number} options.timeoutMs - Deadline for each status call (default 15000)
+ * @param {boolean} options.showStatus - Display gh's status output
  * @param {boolean} options.verbose - Enable verbose logging
  * @param {Object} options.logger - Custom logger
  * @returns {Promise<boolean>} True if authenticated
