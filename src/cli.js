@@ -7,6 +7,8 @@
  */
 
 import { readFileSync } from 'node:fs';
+import { prepareKeyring } from './keyring.js';
+import { configurePam } from './kwallet-config.js';
 import { makeConfig } from 'lino-arguments';
 import {
   setupGitIdentity,
@@ -73,6 +75,16 @@ const config = makeConfig({
         type: 'boolean',
         description: 'Allow automatic login and re-login (disable with --no-auto-login)',
         default: true
+      })
+      .option('keyring-fix', {
+        type: 'boolean',
+        description: 'Configure and unlock headless KWallet (disable with --no-keyring-fix)',
+        default: !getenv('GH_SETUP_GIT_IDENTITY_NO_KEYRING_FIX', false)
+      })
+      .option('configure-kwallet-pam', {
+        type: 'boolean',
+        description: 'Only configure system PAM rules for KWallet password logins',
+        default: false
       })
       // gh auth login options
       .option('hostname', {
@@ -161,7 +173,7 @@ const config = makeConfig({
  * @param {boolean} verbose - Enable verbose logging
  * @returns {Promise<boolean>} True if the git identity matches the GitHub account
  */
-async function runVerify(scope, hostname, verbose) {
+async function runVerify(scope, hostname, verbose, githubError) {
   const scopeFlag = scope === 'local' ? '--local' : '--global';
 
   console.log('Verifying git identity configuration...');
@@ -169,22 +181,20 @@ async function runVerify(scope, hostname, verbose) {
 
   // 1. Run gh auth status
   console.log('1. GitHub CLI authentication status:');
-  console.log('   $ gh auth status');
-  console.log('');
-
-  const { spawn } = await import('node:child_process');
-
-  // Run gh auth status interactively to show full output
-  await new Promise((resolve) => {
-    const child = spawn('gh', ['auth', 'status'], { stdio: 'inherit' });
-    child.on('close', resolve);
-    child.on('error', resolve);
-  });
-
+  if (githubError) {
+    console.log(`   Skipping gh auth status. ${githubError}`);
+  } else {
+    console.log(`   $ gh auth status --hostname ${hostname} --active`);
+    try {
+      await isGhAuthenticated({ hostname, verbose, showStatus: true });
+    } catch (error) {
+      githubError = error.message;
+    }
+  }
   console.log('');
 
   const identity = await verifyGitIdentity({ scope, verbose });
-  const check = await checkGitIdentity({ scope, hostname, verbose });
+  const check = await checkGitIdentity({ scope, hostname, verbose, githubError });
   const origin = (key) => {
     const source = check.sources.filter((item) => item.key === key && item.scope === scope && item.active).at(-1);
     return source ? `   (from ${source.path || source.origin})` : null;
@@ -280,9 +290,19 @@ async function main() {
     // Determine scope
     const scope = config.local ? 'local' : 'global';
 
+    if (config.configureKwalletPam) {
+      if (process.platform !== 'linux' || config.verify || config.dryRun || config.reset || !config.keyringFix) {
+        throw new Error('--configure-kwallet-pam requires Linux and enabled keyring writes.');
+      }
+      process.exit(configurePam() ? 0 : 1);
+    }
+
+    const keyring = await prepareKeyring(config);
+    if (keyring?.error && !config.verify) throw new Error(keyring.error);
+
     // Handle --verify mode
     if (config.verify) {
-      const verified = await runVerify(scope, config.hostname, config.verbose);
+      const verified = await runVerify(scope, config.hostname, config.verbose, keyring?.error);
       process.exit(verified ? 0 : 1);
     }
 
@@ -307,6 +327,9 @@ async function main() {
     };
 
     if (!authenticated) {
+      if (keyring && !keyring.available) {
+        throw new Error('Could not confirm keyring access. Check D-Bus and KWallet before retrying. Saved GitHub credentials were left intact.');
+      }
       if (skipAutoLogin) {
         console.error('GitHub CLI is not authenticated.');
         console.error('');
