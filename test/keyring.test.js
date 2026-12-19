@@ -305,6 +305,15 @@ if (process.platform === 'linux' && process.versions.bun) {
     }
   });
 
+  test('an unlocked empty GNOME collection still allows first-time GitHub login', () => {
+    const { status, stderr, calls } = runWallet('gnome', [], {
+      NO_MATCH: '1', XDG_DATA_HOME: '<home>/empty', MOCK_SCENARIO: 'fresh-login'
+    }, { open: '', '.config/gh/hosts.yml': 'github.com:\n  git_protocol: https\n' });
+    assert.equal(status, 0, stderr);
+    assert.equal(loginCalls(calls).length, 1);
+    assert.ok(!calls.some((s) => /busctl |dbus-run-session|\.Unlock/.test(s)));
+  });
+
   test('a successful process exit without Secret Service registration tries the next daemon', () => {
     const { status, stderr, stdout, calls, inspected } = runWallet('conflict', ['--verbose'],
       { ONLY_DAEMON: 'kwalletd5' }, { '.config/kwalletrc': '[Wallet]\nEnabled=false\n' });

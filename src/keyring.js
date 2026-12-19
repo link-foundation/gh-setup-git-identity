@@ -394,7 +394,10 @@ export async function prepareKeyring(config) {
     console.log(`Session bus address ${env.DBUS_SESSION_BUS_ADDRESS ? 'set' : 'missing'}, KWallet running: ${state.running ?? 'unknown'}`);
   }
   if (verbose || (readOnly && state.nativeLocked !== undefined)) reportWallet(state);
-  const gnomeLogin = state.gnome && !privateBus ? hasGitHubLogin(state, hostname, account) : undefined;
+  // An unlocked provider can also be ready for a first login. Only look
+  // for specific entries when deciding which keyring to recover.
+  const checkLogin = state.gnome && !privateBus && (state.status === 'locked' || (wallet && !readOnly));
+  const gnomeLogin = checkLogin ? hasGitHubLogin(state, hostname, account) : undefined;
   if (state.status === 'unlocked' && !(privateBus && state.otherProvider) && gnomeLogin !== false) {
     return { available: true, privateBus };
   }
