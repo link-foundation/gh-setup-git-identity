@@ -127,7 +127,7 @@ export function configurePam({
     if (!execute('/usr/bin/sed', args)) {
       sudo ??= execute('/usr/bin/sudo', ['-n', 'true']);
       if (!sudo || !execute('/usr/bin/sudo', ['-n', '/usr/bin/sed', ...args])) {
-        warn(`Cannot update ${file} for KWallet auto-unlock (${module}, optional auth and session with auto_start force_run). Rerun with sudo: sudo gh-setup-git-identity --configure-kwallet-pam`);
+        warn(`Cannot update ${file} for KWallet auto-unlock (${module}, optional auth and session with auto_start force_run). Authorize sudo and rerun as your user: sudo -v && gh-setup-git-identity --configure-kwallet-pam`);
         success = false;
         continue;
       }

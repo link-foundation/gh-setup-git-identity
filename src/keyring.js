@@ -37,7 +37,7 @@ export function inspectWallet() {
   if (!process.env.DBUS_SESSION_BUS_ADDRESS) return { status: 'no session D-Bus address' };
   const names = call(bus, '/org/freedesktop/DBus', bus + '.ListNames');
   if (!names) return { status: 'D-Bus probe inconclusive (check dbus-send and the session bus)' };
-  const daemons = [...names.matchAll(/"(org\.kde\.(?:kwalletd[56]|ksecretd|secretservicecompat))"/g)];
+  const daemons = [...names.matchAll(/"(org\.kde\.(?:kwalletd[56]?|ksecretd6?|secretservicecompat))"/g)];
   const running = daemons.length > 0;
   if (!names.includes(`"${secrets}"`)) return { running, status: 'Secret Service unavailable' };
   const owner = getOwner(secrets);
@@ -49,6 +49,16 @@ export function inspectWallet() {
   const value = locked?.match(/boolean (true|false)/)?.[1];
   const status = value ? (value === 'true' ? 'locked' : 'unlocked') : 'Secret Service unresponsive or missing default collection';
   return { running, status, owner, collection, otherProvider };
+}
+
+// Keep the isolated bus alive through status, API calls and Git setup. Never
+// stop or replace a competing provider on the user's session bus.
+function runOnPrivateBus() {
+  const child = spawnSync('dbus-run-session', ['--', process.execPath, ...process.execArgv, ...process.argv.slice(1)], {
+    stdio: 'inherit', env: { ...process.env, GH_SETUP_GIT_IDENTITY_TEMPORARY_BUS: '1' }
+  });
+  if (child.error) throw new Error('Cannot start a private KWallet session. Check that dbus-run-session is installed.');
+  process.exit(child.status ?? 1);
 }
 
 async function startDaemon() {
@@ -125,35 +135,36 @@ export async function prepareKeyring(config) {
 
   let state = inspectWallet();
   const readOnly = verify || dryRun || reset || !keyringFix;
+  const privateBus = env.GH_SETUP_GIT_IDENTITY_TEMPORARY_BUS;
   if (readOnly || verbose || state.status !== 'unlocked') {
     console.log(`Headless keyring for ${hostname}: ${state.status}. KWallet file ${wallet ? 'present' : 'absent'}.`);
   }
-  if (verbose) console.log(`Session bus address ${env.DBUS_SESSION_BUS_ADDRESS ? 'set' : 'missing'}, KWallet running: ${state.running ?? 'unknown'}`);
-  if (state.status === 'unlocked') return { available: true };
-  // Neither a stale wallet file nor a missing probe utility establishes that
-  // KWallet needs repair. Do not change PAM for a different provider.
+  if (verbose) {
+    console.log(`Session bus address ${env.DBUS_SESSION_BUS_ADDRESS ? 'set' : 'missing'}, KWallet running: ${state.running ?? 'unknown'}`);
+    if (state.owner) console.log(`Secret Service owner ${state.owner}, KWallet: ${!state.otherProvider}, collection: ${state.collection ?? 'unknown'}`);
+  }
+  if (state.status === 'unlocked' && !(privateBus && state.otherProvider)) return { available: true, repaired: Boolean(privateBus) };
+  // A locked provider can win the bus name before KDE starts on an SSH
+  // login. Try the on-disk wallet separately, without sending it any calls
+  // through the competing owner. Never start a second active KDE wallet.
+  if (state.otherProvider && !readOnly && wallet && !state.running && !privateBus) {
+    console.log('Another service owns org.freedesktop.secrets. Trying KWallet on a private session bus.');
+    runOnPrivateBus();
+  }
   if (state.otherProvider) {
     return { available: false, error: `Secret Service: ${state.status}. Unlock your active keyring and retry. KWallet was left unchanged.` };
   }
   if (!wallet && !state.running) return;
-  if (state.running === undefined && env.DBUS_SESSION_BUS_ADDRESS) return { available: null };
+  if (state.running === undefined && env.DBUS_SESSION_BUS_ADDRESS && !privateBus) return { available: null };
   if (!readOnly) {
+    if (!env.DBUS_SESSION_BUS_ADDRESS && !privateBus) runOnPrivateBus();
     configureUser(home, configDir);
     configurePam();
-    if (!env.DBUS_SESSION_BUS_ADDRESS && !env.GH_SETUP_GIT_IDENTITY_TEMPORARY_BUS) {
-      // No user bus (e.g. a minimal TTY). Keep the temporary bus alive for
-      // the entire CLI invocation and let dbus-run-session clean it up.
-      const child = spawnSync('dbus-run-session', ['--', process.execPath, ...process.argv.slice(1)], {
-        stdio: 'inherit', env: { ...env, GH_SETUP_GIT_IDENTITY_TEMPORARY_BUS: '1' }
-      });
-      if (!child.error) process.exit(child.status ?? 1);
-    } else {
-      state = await unlock(state);
-    }
+    state = await unlock(state);
     console.log(`KWallet after automatic setup: ${state.status}.`);
   }
-  if (state.status === 'unlocked') return { available: true, repaired: true };
-  if (state.running === undefined && env.DBUS_SESSION_BUS_ADDRESS) return { available: null };
+  if (state.status === 'unlocked' && !state.otherProvider) return { available: true, repaired: true };
+  if (state.running === undefined && env.DBUS_SESSION_BUS_ADDRESS && !privateBus) return { available: null };
   const hint = readOnly
     ? 'Automatic keyring configuration and unlock skipped.'
     : 'Start a password login session with KWallet PAM enabled or unlock the wallet in your desktop session, then retry.';
