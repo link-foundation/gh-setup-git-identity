@@ -78,6 +78,7 @@ test('PAM escalates only with noninteractive sudo and gives recovery instruction
 const dbus = `#!/bin/sh
 echo "dbus-send $*" >> "$MOCK_CALLS"
 if [ "$WALLET" = early ] && [ "$DBUS_SESSION_BUS_ADDRESS" = private ]; then WALLET=pending; fi
+if [ "$WALLET" = native-only ] && [ "$DBUS_SESSION_BUS_ADDRESS" != private ] && [ "$DBUS_SESSION_BUS_ADDRESS" != pam ]; then WALLET=conflict; fi
 if [ "$WALLET" = conflict ] || [ "$WALLET" = disabled ] || [ "$WALLET" = stale ]; then
   if [ "$DBUS_SESSION_BUS_ADDRESS" = private ]; then
     WALLET=stopped
@@ -100,6 +101,13 @@ if [ "$WALLET" = conflict ] || [ "$WALLET" = disabled ] || [ "$WALLET" = stale ]
 fi
 case "$*" in
   *ListNames*)
+    if [ "$WALLET" = native-only ]; then
+      if { [ "$DBUS_SESSION_BUS_ADDRESS" = private ] && [ -e "$HOME/started" ]; } || [ -e "$HOME/open" ]; then
+        if [ "$EXPECTED" = enterprise ]; then echo 'string "org.kde.secretservicecompat" string "org.kde.ksecretd"'
+        else echo 'string "org.kde.kwalletd5"'; fi
+      else echo 'string "org.freedesktop.DBus"'; fi
+      exit 0
+    fi
     if [ "$WALLET" = pending ] && [ ! -e "$HOME/ready" ]; then
       [ ! -e "$HOME/open" ] || touch "$HOME/ready"
       echo 'string "org.freedesktop.DBus"'
@@ -128,7 +136,7 @@ case "$*" in
     fi
     if [ -z "$REQUIRE_PAM" ]; then touch "$HOME/open"; fi ;;
   *KWallet.isOpen*)
-    if [ "$WALLET" = native ]; then echo 'boolean true'; else echo 'boolean false'; fi ;;
+    if [ "$WALLET" = native ] || { [ "$WALLET" = native-only ] && [ -e "$HOME/open" ]; }; then echo 'boolean true'; else echo 'boolean false'; fi ;;
   *Prompt.Prompt*) touch "$HOME/open" ;;
   *) exit 1 ;;
 esac
@@ -153,6 +161,28 @@ function runWallet(wallet, args = [], env = {}, files = {}) {
       ...files
     },
     setup({ home, bin }) {
+      if (wallet === 'native-only') {
+        writeFileSync(join(bin, 'kwallet-query'), `#!/bin/sh
+echo "kwallet-query $*" >> "$MOCK_CALLS"
+test -e "$HOME/open" && test "$QT_QPA_PLATFORM" = offscreen || exit 1
+echo 'sensitive-fixture' >&2
+[ -z "$QUERY_FAILURE" ] || exit 4
+echo sensitive-fixture
+`, { mode: 0o755 });
+        writeFileSync(join(bin, 'gh'), `#!/bin/sh
+echo "gh $*" >> "$MOCK_CALLS"
+if [ "$EXPECTED" = enterprise ]; then
+  test "$GH_ENTERPRISE_TOKEN" = sensitive-fixture || exit 1
+else
+  test "$GH_TOKEN" = sensitive-fixture || exit 1
+fi
+if [ "$1" = api ]; then echo fixture; fi
+`, { mode: 0o755 });
+        writeFileSync(join(bin, 'git'), `#!/bin/sh
+echo "git $*" >> "$MOCK_CALLS"
+if [ -n "$GH_TOKEN$GH_ENTERPRISE_TOKEN" ]; then echo leaked >> "$MOCK_CALLS"; exit 1; fi
+`, { mode: 0o755 });
+      }
       if (wallet === 'race') {
         writeFileSync(join(bin, 'gh'), `#!/bin/sh
 if [ "$2" = status ] && [ ! -e "$HOME/timed-out" ]; then
@@ -283,6 +313,38 @@ if (process.platform === 'linux' && process.versions.bun) {
       assert.deepEqual(inspected.slice(0, 2), [hosts, 'saved wallet']);
       assert.deepEqual(inspected.slice(5), ['@include common-auth\n', '@include common-auth\n',
         'auth optional pam_kwallet5.so\nsession optional pam_kwallet5.so auto_start\n']);
+    }
+  });
+
+  test('native KWallet unlock works without Secret Service registration after PAM', () => {
+    for (const [args, env, host] of [
+      [[], { MOCK_TTY: '1', NO_SUDO: '1' }, 'github.com'],
+      [['--repair', '--hostname', 'work.example'], { PAM_KWALLET5_LOGIN: 'pending', EXPECTED: 'enterprise' }, 'work.example']
+    ]) {
+      const yaml = host + ':\n  user: me\n';
+      const { calls, status, stdout, stderr, inspected } = runWallet('native-only', [...args, '--verbose'], env,
+        { '.config/gh/hosts.yml': yaml });
+      assert.equal(status, 0, stdout + stderr);
+      const query = calls.indexOf("kwallet-query -f Secret Service -r Password for 'me' on 'gh:" + host + "' kdewallet");
+      assert.ok(query > calls.lastIndexOf('pam_kwallet_init offscreen') && query < calls.findIndex((s) => s.startsWith('gh ')));
+      const daemon = env.EXPECTED ? 'org.kde.ksecretd' : 'org.kde.kwalletd5';
+      assert.ok(stdout.includes(daemon) && stdout.includes('kdewallet open'));
+      if (env.EXPECTED) assert.ok(calls.some((s) => s.includes('/ksecretd org.kde.KWallet.isOpen')));
+      assert.ok(![stdout, stderr, ...calls].some((s) => s.includes('sensitive-fixture') || s.includes('leaked')));
+      assert.equal(calls.filter((s) => s.includes('QCoreApplication.quit')).length, env.NO_SUDO ? 2 : 1);
+      assert.deepEqual(loginCalls(calls), []);
+      assert.deepEqual(inspected.slice(0, 2), [yaml, 'saved wallet']);
+      assert.equal(configCalls(calls).length, 2);
+    }
+  });
+
+  test('native lookup is never attempted while locked and fails closed without exposing output', () => {
+    for (const env of [{}, { PAM_KWALLET5_LOGIN: 'pending', QUERY_FAILURE: '1', MOCK_TTY: '1' }]) {
+      const { calls, status, stdout, stderr } = runWallet('native-only', ['--verbose'], env);
+      assert.equal(status, 1);
+      assert.equal(calls.filter((s) => s.startsWith('kwallet-query')).length, env.QUERY_FAILURE ? 1 : 0);
+      assert.ok(!calls.some((s) => /^(gh |su |wallet-pam )/.test(s)));
+      assert.ok(!(stdout + stderr).includes('sensitive-fixture') && stderr.includes('left intact'));
     }
   });
 

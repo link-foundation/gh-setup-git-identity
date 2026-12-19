@@ -272,14 +272,14 @@ export async function runGhAuthSetupGit(options = {}) {
 
   log.debug(() => `Running: gh ${args.join(' ')}`);
 
-  let result = await execCommand('gh', args);
+  let result = await execCommand('gh', args, { env: options.ghEnv });
 
   const path = getGlobalGitConfigPaths().write;
   if (result.exitCode !== 0 && isBusyError(result.stderr) && existsSync(path)) {
     // gh writes through `git config --global`; let it update a copy and write that back in place.
     log.debug(() => `${path} cannot be replaced atomically (${result.stderr}); rewriting it in place`);
     result = await rewriteConfigInPlace(path, (copy) =>
-      execCommand('gh', args, { env: { ...process.env, GIT_CONFIG_GLOBAL: copy } }));
+      execCommand('gh', args, { env: { ...(options.ghEnv ?? process.env), GIT_CONFIG_GLOBAL: copy } }));
   }
 
   if (result.exitCode !== 0) {
@@ -312,12 +312,12 @@ export async function isGhAuthenticated(options = {}) {
 
   log.debug(() => `Running: gh ${args.join(' ')}`);
 
-  let result = await execCommand('gh', args, { timeoutMs: options.timeoutMs });
+  let result = await execCommand('gh', args, { timeoutMs: options.timeoutMs, env: options.ghEnv });
   if (hostname && result.exitCode !== 0 && /^unknown flag: --active\r?$/m.test(result.stderr)) {
     // Older GitHub CLI releases can scope status to a host but cannot filter by active account.
     args.pop();
     log.debug(() => `Running: gh ${args.join(' ')}`);
-    result = await execCommand('gh', args, { timeoutMs: options.timeoutMs });
+    result = await execCommand('gh', args, { timeoutMs: options.timeoutMs, env: options.ghEnv });
   }
 
   if (options.showStatus) {
@@ -348,7 +348,7 @@ export async function getGitHubUsername(options = {}) {
 
   log.debug(() => 'Getting GitHub username...');
 
-  const result = await queryGitHub('user', '.login', hostname);
+  const result = await queryGitHub('user', '.login', hostname, options.ghEnv);
 
   if (result.exitCode !== 0) {
     throw new Error(`Failed to get GitHub username: ${result.stderr}`);
@@ -360,21 +360,24 @@ export async function getGitHubUsername(options = {}) {
   return username;
 }
 
-function queryGitHub(endpoint, filter, hostname) {
+function queryGitHub(endpoint, filter, hostname, env) {
   const args = ['api', endpoint, '--jq', filter];
   if (hostname) {
     args.push('--hostname', hostname);
   }
-  return execCommand('gh', args);
+  return execCommand('gh', args, { env });
+}
+
+export function tokenVariableNames(hostname) {
+  const host = (hostname || process.env.GH_HOST || defaultAuthOptions.hostname).toLowerCase();
+  const useCloudToken = /(?:^|\.)(?:github\.com|github\.localhost)$|\.ghe\.com$/.test(host);
+  return useCloudToken
+    ? ['GH_TOKEN', 'GITHUB_TOKEN']
+    : ['GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'];
 }
 
 export function environmentTokenVariable(hostname) {
-  const host = (hostname || process.env.GH_HOST || defaultAuthOptions.hostname).toLowerCase();
-  const useCloudToken = /(?:^|\.)(?:github\.com|github\.localhost)$|\.ghe\.com$/.test(host);
-  const names = useCloudToken
-    ? ['GH_TOKEN', 'GITHUB_TOKEN']
-    : ['GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'];
-  return names.find((name) => process.env[name]);
+  return tokenVariableNames(hostname).find((name) => process.env[name]);
 }
 
 class GitHubEmailPermissionError extends Error {
@@ -403,7 +406,7 @@ export async function getGitHubEmail(options = {}) {
 
   log.debug(() => 'Getting GitHub primary email...');
 
-  const result = await queryGitHub('user/emails', '.[] | select(.primary==true) | .email', hostname);
+  const result = await queryGitHub('user/emails', '.[] | select(.primary==true) | .email', hostname, options.ghEnv);
 
   if (result.exitCode !== 0) {
     const scope = result.stderr.match(/^gh: This API operation needs the "(user(?::email)?)" scope\./m)?.[1];
@@ -788,7 +791,7 @@ export async function setupGitIdentity(options = {}) {
 
   const hostname = options.hostname ?? authOptions?.hostname ?? (authOptions ? defaultAuthOptions.hostname : undefined);
   const log = createDefaultLogger({ verbose, logger });
-  const userInfoOptions = { hostname, verbose, logger };
+  const userInfoOptions = { hostname, verbose, logger, ghEnv: options.ghEnv };
 
   log(() => '\nFetching GitHub user information...');
 

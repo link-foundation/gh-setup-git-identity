@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { load, FAILSAFE_SCHEMA } from 'js-yaml';
-import { environmentTokenVariable } from './index.js';
+import { environmentTokenVariable, tokenVariableNames } from './index.js';
 import { configurePam, configureUser, initScripts, installedModule, suReady } from './kwallet-config.js';
 
 const secrets = 'org.freedesktop.secrets';
@@ -13,11 +13,17 @@ const service = 'org.freedesktop.Secret.Service';
 const root = '/org/freedesktop/secrets';
 const bus = 'org.freedesktop.DBus';
 
-export function usesKeyring(yaml, hostname) {
+function keyringAccount(yaml, hostname) {
   const hosts = load(yaml, { schema: FAILSAFE_SCHEMA });
   const host = Object.entries(hosts || {}).find(([name]) => name.toLowerCase() === hostname.toLowerCase())?.[1];
-  if (!host || typeof host !== 'object') return false;
-  return !host.oauth_token && !host.users?.[host.user]?.oauth_token;
+  if (!host || typeof host !== 'object' || host.oauth_token || host.users?.[host.user]?.oauth_token) return;
+  if (host.user != null && typeof host.user !== 'string') throw new Error('Invalid gh account');
+  // Legacy gh versions stored a single credential with an empty username.
+  return host.user ?? '';
+}
+
+export function usesKeyring(yaml, hostname) {
+  return keyringAccount(yaml, hostname) !== undefined;
 }
 
 // Use a fresh, bounded connection for each operation. Address the unique owner
@@ -39,8 +45,8 @@ function getOwner(name) {
 }
 
 function nativeLock(owner, daemon) {
-  if (!owner || !daemon?.startsWith('org.kde.kwalletd')) return;
-  const path = '/modules/' + daemon.split('.').pop();
+  if (!owner || !daemon || daemon === 'org.kde.secretservicecompat') return;
+  const path = daemon.startsWith('org.kde.ksecretd') ? '/ksecretd' : '/modules/' + daemon.split('.').pop();
   const reply = call(owner, path, 'org.kde.KWallet.isOpen', 'string:kdewallet');
   if (reply.includes('boolean true')) return false;
   if (reply.includes('boolean false')) return true;
@@ -52,15 +58,18 @@ export function inspectWallet() {
   if (probe.stderr?.startsWith('Failed to open connection')) return { noBus: true, status: 'session D-Bus unavailable' };
   const names = probe.status === 0 && probe.stdout;
   if (!names) return { inconclusive: true, status: 'D-Bus probe inconclusive (check dbus-send and the session bus)' };
-  const daemons = [...names.matchAll(/"(org\.kde\.(?:kwalletd[56]?|ksecretd6?|secretservicecompat))"/g)];
+  const daemons = [...names.matchAll(/"(org\.kde\.(?:kwalletd[56]?|ksecretd6?|secretservicecompat))"/g)].map(([, name]) => name);
+  // Prefer the actual daemon over compatibility names owned by the same process.
+  const native = daemons.find((name) => /(?:kwalletd[56]|ksecretd6?)$/.test(name)) ?? daemons[0];
   const running = daemons.length > 0;
   if (!names.includes(`"${secrets}"`)) {
-    const daemon = daemons.find(([, name]) => name.startsWith('org.kde.kwalletd'))?.[1];
-    const nativeLocked = daemon && nativeLock(getOwner(daemon), daemon);
-    return { running, nativeLocked, status: 'Secret Service unavailable' };
+    const nativeOwner = native && getOwner(native);
+    const nativeLocked = nativeLock(nativeOwner, native);
+    return { running, daemon: native, nativeOwner, nativeLocked, status: 'Secret Service unavailable' };
   }
   const owner = getOwner(secrets);
-  const daemon = owner && daemons.find(([, name]) => getOwner(name) === owner)?.[1];
+  const daemon = owner && (native && getOwner(native) === owner ? native :
+    daemons.find((name) => name !== native && getOwner(name) === owner));
   const otherProvider = owner && !daemon;
   const alias = owner && call(owner, root, service + '.ReadAlias', 'string:default');
   const collection = alias?.match(/object path "(\/org\/freedesktop\/secrets\/[\w/]+)"/)?.[1];
@@ -69,6 +78,34 @@ export function inspectWallet() {
   const value = locked?.match(/boolean (true|false)/)?.[1];
   const status = value ? (value === 'true' ? 'locked' : 'unlocked') : 'Secret Service unresponsive or missing default collection';
   return { running, status, owner, collection, otherProvider, daemon };
+}
+
+function reportWallet(state) {
+  if (state.owner) console.log(`Secret Service owner ${state.owner}, KWallet: ${!state.otherProvider}, collection: ${state.collection ?? 'unknown'}`);
+  if (state.daemon && !state.owner) {
+    const lock = state.nativeLocked === undefined ? 'state unknown' : state.nativeLocked ? 'locked' : 'open';
+    console.log(`${state.daemon} owner ${state.nativeOwner ?? 'unknown'}, kdewallet ${lock}. No org.freedesktop.secrets registration.`);
+  }
+}
+
+// Before KF 5.97 a running kwalletd5 had no Secret Service API. Newer
+// daemons can also expose just the native API. Use go-keyring's exact label
+// for the selected account. Never list entries or try other accounts.
+function nativeCredential(hostname, account) {
+  const label = `Password for '${account}' on 'gh:${hostname.toLowerCase()}'`;
+  const result = spawnSync('kwallet-query', ['-f', 'Secret Service', '-r', label, 'kdewallet'], {
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000, killSignal: 'SIGKILL',
+    env: { ...process.env, QT_QPA_PLATFORM: 'offscreen' }
+  });
+  const token = result.stdout?.trim();
+  if (result.status !== 0 || !token || /[\s\0]/.test(token)) {
+    const reason = result.error?.code ?? result.signal ?? `exit ${result.status}`;
+    return { available: false, error: `KWallet is open but kwallet-query could not read the selected GitHub login (${reason}). Check that kwallet-query is installed and the entry belongs to this wallet. Saved GitHub credentials were left intact.` };
+  }
+  console.log('Using the saved GitHub login from the open native KWallet for this run.');
+  // Never write a credential to process.env, files, arguments or logs.
+  const [name] = tokenVariableNames(hostname);
+  return { available: true, repaired: true, ghEnv: { ...process.env, [name]: token } };
 }
 
 // Keep the isolated bus alive through status, API calls and Git setup. Never
@@ -99,7 +136,7 @@ async function startDaemon(state, verbose) {
       const outcome = child.signalCode || (child.exitCode === null ? 'still running' : `exit ${child.exitCode}`);
       console.log(`${name} did not register the Secret Service (${outcome}).`);
     }
-    if (state.owner || state.running === undefined) return state;
+    if (state.owner || state.nativeLocked !== undefined || state.running === undefined) return state;
   }
   console.warn('No KWallet daemon registered the Secret Service. Check that ksecretd, kwalletd6 or kwalletd5 is installed with Secret Service support.');
   return state;
@@ -215,8 +252,10 @@ export async function prepareKeyring(config) {
   const configDir = env.XDG_CONFIG_HOME || join(home, '.config');
   const hosts = join(env.GH_CONFIG_DIR || join(configDir, 'gh'), 'hosts.yml');
   if (!existsSync(hosts)) return;
+  let account;
   try {
-    if (!usesKeyring(readFileSync(hosts, 'utf8'), hostname)) return;
+    account = keyringAccount(readFileSync(hosts, 'utf8'), hostname);
+    if (account === undefined) return;
   } catch {
     // Parser errors can contain credential-bearing lines from hosts.yml.
     throw new Error(`Could not inspect GitHub credential storage in ${hosts}`);
@@ -237,7 +276,7 @@ export async function prepareKeyring(config) {
   }
   if (verbose) {
     console.log(`Session bus address ${env.DBUS_SESSION_BUS_ADDRESS ? 'set' : 'missing'}, KWallet running: ${state.running ?? 'unknown'}`);
-    if (state.owner) console.log(`Secret Service owner ${state.owner}, KWallet: ${!state.otherProvider}, collection: ${state.collection ?? 'unknown'}`);
+    reportWallet(state);
   }
   if (state.status === 'unlocked' && !(privateBus && state.otherProvider)) return { available: true, privateBus };
   // A locked provider can win the bus name before KDE starts on an SSH
@@ -273,12 +312,15 @@ export async function prepareKeyring(config) {
     }
     const emptyBus = privateBus && state.running === false && !state.owner;
     state = await unlock(state, freshLogin && emptyBus && loginMethod(), verbose);
-    if (emptyBus && state.owner && !state.otherProvider) {
+    const owner = state.owner ?? state.nativeOwner;
+    if (emptyBus && owner && !state.otherProvider) {
       // kwalletd5 can outlive dbus-run-session. Quit only the unique owner
       // that appeared on our previously empty private bus during unlock.
-      process.once('exit', () => call(state.owner, '/MainApplication', 'org.qtproject.Qt.QCoreApplication.quit'));
+      process.once('exit', () => call(owner, '/MainApplication', 'org.qtproject.Qt.QCoreApplication.quit'));
     }
+    if (verbose) reportWallet(state);
     console.log(`KWallet after automatic setup: ${state.status}.`);
+    if (state.nativeLocked === false) return nativeCredential(hostname, account);
     if (!freshLogin && !state.otherProvider && !state.inconclusive && state.status !== 'unlocked' && loginMethod()) {
       // Older kwalletd releases cannot take over an already registered name.
       runOnPrivateBus('pam');
