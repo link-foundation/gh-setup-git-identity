@@ -18,8 +18,9 @@ function keyringAccount(yaml, hostname) {
   const host = Object.entries(hosts || {}).find(([name]) => name.toLowerCase() === hostname.toLowerCase())?.[1];
   if (!host || typeof host !== 'object' || host.oauth_token || host.users?.[host.user]?.oauth_token) return;
   if (host.user != null && typeof host.user !== 'string') throw new Error('Invalid gh account');
-  // Legacy gh versions stored a single credential with an empty username.
-  return host.user ?? '';
+  // Before the users map, gh stored a single host credential under ''
+  // even when hosts.yml included a user field.
+  return host.users ? host.user ?? '' : '';
 }
 
 export function usesKeyring(yaml, hostname) {
@@ -61,14 +62,14 @@ export function inspectWallet() {
   const daemons = [...names.matchAll(/"(org\.kde\.(?:kwalletd[56]?|ksecretd6?|secretservicecompat))"/g)].map(([, name]) => name);
   // Prefer the actual daemon over compatibility names owned by the same process.
   const native = daemons.find((name) => /(?:kwalletd[56]|ksecretd6?)$/.test(name)) ?? daemons[0];
+  const nativeOwner = native && getOwner(native);
   const running = daemons.length > 0;
   if (!names.includes(`"${secrets}"`)) {
-    const nativeOwner = native && getOwner(native);
     const nativeLocked = nativeLock(nativeOwner, native);
     return { running, daemon: native, nativeOwner, nativeLocked, status: 'Secret Service unavailable' };
   }
   const owner = getOwner(secrets);
-  const daemon = owner && (native && getOwner(native) === owner ? native :
+  const daemon = owner && (nativeOwner === owner ? native :
     daemons.find((name) => name !== native && getOwner(name) === owner));
   const otherProvider = owner && !daemon;
   const alias = owner && call(owner, root, service + '.ReadAlias', 'string:default');
@@ -77,14 +78,18 @@ export function inspectWallet() {
     'string:org.freedesktop.Secret.Collection', 'string:Locked');
   const value = locked?.match(/boolean (true|false)/)?.[1];
   const status = value ? (value === 'true' ? 'locked' : 'unlocked') : 'Secret Service unresponsive or missing default collection';
+  if (otherProvider && native && status !== 'unlocked') {
+    const nativeLocked = nativeLock(nativeOwner, native);
+    return { running, status, owner, collection, otherProvider, daemon: native, nativeOwner, nativeLocked };
+  }
   return { running, status, owner, collection, otherProvider, daemon };
 }
 
 function reportWallet(state) {
   if (state.owner) console.log(`Secret Service owner ${state.owner}, KWallet: ${!state.otherProvider}, collection: ${state.collection ?? 'unknown'}`);
-  if (state.daemon && !state.owner) {
+  if (state.daemon && (!state.owner || state.otherProvider)) {
     const lock = state.nativeLocked === undefined ? 'state unknown' : state.nativeLocked ? 'locked' : 'open';
-    console.log(`${state.daemon} owner ${state.nativeOwner ?? 'unknown'}, kdewallet ${lock}. No org.freedesktop.secrets registration.`);
+    console.log(`${state.daemon} owner ${state.nativeOwner ?? 'unknown'}, kdewallet ${lock}. This daemon does not own org.freedesktop.secrets.`);
   } else if (state.running === false && !state.owner) {
     console.log('Neither a KWallet daemon nor org.freedesktop.secrets is registered on this bus.');
   }
@@ -294,17 +299,19 @@ export async function prepareKeyring(config) {
   }
   if (verbose) {
     console.log(`Session bus address ${env.DBUS_SESSION_BUS_ADDRESS ? 'set' : 'missing'}, KWallet running: ${state.running ?? 'unknown'}`);
-    reportWallet(state);
   }
+  if (verbose || (readOnly && state.nativeLocked !== undefined)) reportWallet(state);
   if (state.status === 'unlocked' && !(privateBus && state.otherProvider)) return { available: true, privateBus };
-  // A locked provider can win the bus name before KDE starts on an SSH
-  // login. Try the on-disk wallet separately, without sending unlock requests
-  // to the competing owner or stopping any service on the original bus.
-  if (state.otherProvider && !readOnly && wallet && !state.running && !privateBus) {
-    console.log('Another service owns org.freedesktop.secrets. Trying KWallet on a private session bus.');
-    runOnPrivateBus();
-  }
   if (state.otherProvider) {
+    // Don't unlock or replace the competing service. KWallet may already
+    // be open alongside it, or a pending PAM login may still be usable.
+    if (!readOnly && wallet && !privateBus) {
+      if (state.nativeLocked === false) return nativeCredential(hostname, account);
+      if (!state.running || (state.nativeLocked && (pendingLogin() || (process.stdin.isTTY && !config.withToken)))) {
+        console.log('Another service owns org.freedesktop.secrets. Trying KWallet on a private session bus.');
+        runOnPrivateBus();
+      }
+    }
     return { available: false, error: `Secret Service: ${state.status}. Unlock your active keyring and retry. KWallet was left unchanged.` };
   }
   if (!wallet && !state.running && !privateBus) return;

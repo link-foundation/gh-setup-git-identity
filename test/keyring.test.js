@@ -77,7 +77,7 @@ test('PAM escalates only with noninteractive sudo and gives recovery instruction
 
 const dbus = `#!/bin/sh
 echo "dbus-send $*" >> "$MOCK_CALLS"
-if [ "$WALLET" = early ] && [ "$DBUS_SESSION_BUS_ADDRESS" = private ]; then WALLET=pending; fi
+if { [ "$WALLET" = early ] || [ "$WALLET" = foreign ]; } && [ "$DBUS_SESSION_BUS_ADDRESS" = private ]; then WALLET=pending; fi
 if [ "$WALLET" = native-only ] && [ "$DBUS_SESSION_BUS_ADDRESS" != private ] && [ "$DBUS_SESSION_BUS_ADDRESS" != pam ]; then WALLET=conflict; fi
 if [ "$WALLET" = conflict ] || [ "$WALLET" = disabled ] || [ "$WALLET" = stale ]; then
   if [ "$DBUS_SESSION_BUS_ADDRESS" = private ]; then
@@ -127,6 +127,7 @@ case "$*" in
     [ "$WALLET" != stuck ] || exit 1
     echo 'object path "/org/freedesktop/secrets/collection/kdewallet"' ;;
   *Properties.Get*)
+    if [ "$WALLET" = foreign ]; then echo 'variant boolean true'; exit 0; fi
     if [ "$WALLET" = open ] || [ -e "$HOME/open" ] || { [ "$WALLET" = race ] && [ ! -e "$HOME/timed-out" ]; }; then echo 'variant boolean false'
     else echo 'variant boolean true'; fi ;;
   *Unlock*)
@@ -136,7 +137,7 @@ case "$*" in
     fi
     if [ -z "$REQUIRE_PAM" ]; then touch "$HOME/open"; fi ;;
   *KWallet.isOpen*)
-    if [ "$WALLET" = native ] || { [ "$WALLET" = native-only ] && [ -e "$HOME/open" ]; }; then echo 'boolean true'; else echo 'boolean false'; fi ;;
+    if [ "$WALLET" = native ] || [ -e "$HOME/open" ]; then echo 'boolean true'; else echo 'boolean false'; fi ;;
   *Prompt.Prompt*) touch "$HOME/open" ;;
   *) exit 1 ;;
 esac
@@ -161,7 +162,7 @@ function runWallet(wallet, args = [], env = {}, files = {}) {
       ...files
     },
     setup({ home, bin }) {
-      if (wallet === 'native-only') {
+      if (wallet === 'native-only' || (wallet === 'foreign' && 'open' in files)) {
         writeFileSync(join(bin, 'kwallet-query'), `#!/bin/sh
 echo "kwallet-query $*" >> "$MOCK_CALLS"
 test -e "$HOME/open" && test "$QT_QPA_PLATFORM" = offscreen || exit 1
@@ -331,7 +332,7 @@ if (process.platform === 'linux' && process.versions.bun) {
       [[], { MOCK_TTY: '1', NO_SUDO: '1' }, 'github.com'],
       [['--repair', '--hostname', 'work.example'], { PAM_KWALLET5_LOGIN: 'pending', EXPECTED: 'enterprise' }, 'work.example']
     ]) {
-      const yaml = host + ':\n  user: me\n';
+      const yaml = host + ':\n  user: me\n  users:\n    me:\n';
       const { calls, status, stdout, stderr, inspected } = runWallet('native-only', [...args, '--verbose'], env,
         { '.config/gh/hosts.yml': yaml });
       assert.equal(status, 0, stdout + stderr);
@@ -345,6 +346,21 @@ if (process.platform === 'linux' && process.versions.bun) {
       assert.deepEqual(loginCalls(calls), []);
       assert.deepEqual(inspected.slice(0, 2), [yaml, 'saved wallet']);
       assert.equal(configCalls(calls).length, 2);
+    }
+  });
+
+  test('reuse an open native wallet alongside a locked provider without switching buses', () => {
+    const { status, stderr, stdout, calls, inspected } = runWallet('foreign', ['--verbose'], {}, { open: '' });
+    assert.equal(status, 0, stdout + stderr);
+    // Single-account gh stored its active credential with an empty username.
+    assert.ok(calls.includes("kwallet-query -f Secret Service -r Password for '' on 'gh:github.com' kdewallet"));
+    assert.ok(!calls.some((s) => /dbus-run-session|\.Unlock|QCoreApplication.quit|auth login/.test(s)));
+    assert.deepEqual(inspected.slice(2, 6), ['# keep', null, null, '@include common-auth\n']);
+    for (const [args, env] of [[['--verify']], [['--dry-run']], [['--no-keyring-fix']],
+      [[], { GH_SETUP_GIT_IDENTITY_NO_KEYRING_FIX: 'true' }]]) {
+      const check = runWallet('foreign', args, env, { open: '' });
+      assert.ok(check.stdout.includes('kdewallet open'));
+      assert.ok(!check.calls.some((s) => /^(gh |kwallet-query|dbus-run-session)|\.Unlock/.test(s)));
     }
   });
 
@@ -449,6 +465,14 @@ if (process.platform === 'linux' && process.versions.bun) {
       server.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test('a locked competing provider and closed KWallet leave the pending login for a private bus', () => {
+    const { status, stderr, calls } = runWallet('foreign', [], { PAM_KWALLET5_LOGIN: '<home>/socket' });
+    assert.equal(status, 0, stderr);
+    const bus = calls.indexOf('dbus-run-session');
+    assert.ok(bus > 0 && bus < calls.indexOf('pam_kwallet_init offscreen'));
+    assert.ok(!calls.some((s) => /\.Unlock|auth login|^su /.test(s)));
   });
 
   test('an early locked daemon does not consume the pending PAM login on the wrong bus', () => {
