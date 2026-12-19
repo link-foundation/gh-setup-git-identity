@@ -11,15 +11,7 @@ touch "$root/.local/share/kwalletd/kdewallet.kwl"
 env -i HOME="$root" XDG_RUNTIME_DIR="$root" PATH="${PREFIX:-}/usr/bin:$PATH" \
   LD_LIBRARY_PATH="${PREFIX:-}/usr/lib/$(cc -dumpmachine)" dbus-run-session -- bash -eu <<'FIXTURE'
 # The real gh talks only to a local fixture over a Unix socket.
-bun -e '
-  import { createServer } from "node:http";
-  createServer((req, res) => {
-    if (req.headers.authorization?.split(" ")[1] !== "fixture-value") res.statusCode = 401;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify(req.url === "/user/emails" ?
-      [{ email: "fixture@example.test", primary: true }] : { login: "fixture" }));
-  }).listen(process.env.HOME + "/api.sock");
-' &
+bun experiments/issue-39-api.mjs &
 api=$!
 trap 'kill "$api" "$daemon"; wait || true' EXIT
 wait_for_service() {

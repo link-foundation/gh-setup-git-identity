@@ -109,9 +109,13 @@ function hasGitHubLogin({ owner, collection }, hostname, account) {
   return false;
 }
 
+function ownerPid(owner) {
+  return Number(call(bus, '/org/freedesktop/DBus', bus + '.GetConnectionUnixProcessID', 'string:' + owner)
+    .match(/uint32 (\d+)/)?.[1]);
+}
+
 function isGnomeDaemon(owner) {
-  const pid = call(bus, '/org/freedesktop/DBus', bus + '.GetConnectionUnixProcessID', 'string:' + owner)
-    .match(/uint32 (\d+)/)?.[1];
+  const pid = ownerPid(owner);
   try {
     return pid && readlinkSync(`/proc/${pid}/exe`) === '/usr/bin/gnome-keyring-daemon';
   } catch {
@@ -203,7 +207,7 @@ async function startDaemon(state, verbose) {
     state = await waitForService(name, verbose, child);
     if (state.owner && !state.otherProvider) {
       console.log(`Started ${name} with QT_QPA_PLATFORM=offscreen`);
-      return state;
+      return { ...state, startedPid: child.pid };
     }
     if (verbose) {
       const outcome = child.signalCode || (child.exitCode === null ? 'still running' : `exit ${child.exitCode}`);
@@ -348,7 +352,9 @@ export async function unlock(state, freshLogin = false, verbose = false) {
     state = await startDaemon(state, verbose);
   }
   if (state.status === 'locked' && !state.otherProvider) {
+    const { owner, startedPid } = state;
     state = await unlockCollection(state);
+    if (startedPid && owner === state.owner) state.startedPid = startedPid;
   }
   return state;
 }
@@ -443,16 +449,31 @@ export async function prepareKeyring(config) {
       process.once('exit', quit);
     }
     if (verbose) reportWallet(state);
-    console.log(`KWallet after automatic setup: ${state.status}.`);
     if (state.nativeLocked === false) return nativeCredential(hostname, account);
-    if (!freshLogin && !state.otherProvider && !state.inconclusive && state.status !== 'unlocked' && loginMethod()) {
+    const method = !freshLogin && !state.otherProvider && !state.inconclusive && state.status !== 'unlocked' && loginMethod();
+    if (method) {
       // Older kwalletd releases cannot take over an already registered name.
+      // Retire only the still-locked process we just launched, by unique
+      // owner. PAM can then serve subsequent gh commands on this same bus.
       if (emptyBus && owner) {
         process.off('exit', quit);
         quit();
       }
-      runOnPrivateBus('pam');
+      if (!privateBus && state.startedPid && state.status === 'locked' &&
+          ownerPid(owner) === state.startedPid && nativeLock(owner, state.daemon) === true) {
+        quit();
+        for (let i = 0; i < 5; i++) {
+          await delay(100);
+          state = inspectWallet();
+          if (state.owner !== owner) break;
+        }
+      }
+      if (privateBus || state.running !== false || state.owner) runOnPrivateBus('pam');
+      state = await unlock(state, method, verbose);
+      if (verbose) reportWallet(state);
+      if (state.nativeLocked === false) return nativeCredential(hostname, account);
     }
+    console.log(`KWallet after automatic setup: ${state.status}.`);
   }
   if (state.status === 'unlocked' && !state.otherProvider) return { available: true, repaired: true, privateBus };
   if (state.inconclusive && !privateBus) return { available: null };

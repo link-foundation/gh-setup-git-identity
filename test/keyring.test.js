@@ -94,6 +94,7 @@ if [ "$WALLET" = gnome ]; then
   exit 0
 fi
 if { [ "$WALLET" = early ] || [ "$WALLET" = foreign ]; } && [ "$DBUS_SESSION_BUS_ADDRESS" = private ]; then WALLET=pending; fi
+if [ "$WALLET" = stopped ] && [ "$DBUS_SESSION_BUS_ADDRESS" = private ]; then WALLET=pending; fi
 if [ "$WALLET" = native-only ] && [ "$DBUS_SESSION_BUS_ADDRESS" != private ] && [ "$DBUS_SESSION_BUS_ADDRESS" != pam ]; then WALLET=conflict; fi
 if [ "$WALLET" = conflict ] || [ "$WALLET" = disabled ] || [ "$WALLET" = stale ]; then
   if [ "$DBUS_SESSION_BUS_ADDRESS" = private ]; then
@@ -130,7 +131,7 @@ case "$*" in
       exit 0
     fi
     [ "$WALLET" != inconclusive ] || exit 1
-    if [ "$WALLET" != stopped ] || [ -e "$HOME/started" ]; then
+    if [ "$WALLET" != stopped ] || [ -e "$HOME/started" ] || [ -e "$HOME/open" ]; then
       echo 'string "org.kde.kwalletd6" string "org.freedesktop.secrets"'
     else
       echo 'string "org.freedesktop.DBus"'
@@ -139,6 +140,9 @@ case "$*" in
     if [ "$WALLET" = foreign ]; then echo 'string ":1.99"'
     else echo 'string ":1.43"'; fi ;;
   *GetNameOwner*) echo 'string ":1.43"' ;;
+  *GetConnectionUnixProcessID*)
+    if [ "$DAEMON_CHANGED" ]; then echo "uint32 1"; else echo "uint32 $(cat "$HOME/started")"; fi ;;
+  *QCoreApplication.quit*) rm -f "$HOME/started" ;;
   *ReadAlias*)
     [ "$WALLET" != stuck ] || exit 1
     echo 'object path "/org/freedesktop/secrets/collection/kdewallet"' ;;
@@ -241,7 +245,7 @@ exec "$@"
 echo "${daemon} $QT_QPA_PLATFORM" >> "$MOCK_CALLS"
 if [ -n "$ONLY_DAEMON" ] && [ "$ONLY_DAEMON" != "${daemon}" ]; then exit 0; fi
 if [ "$SLOW_START" ]; then sleep 2; fi
-touch "$HOME/started"
+echo $$ > "$HOME/started"
 `, { mode: 0o755 });
       }
       writeFileSync(join(home, 'pam_kwallet_init'), `#!/bin/sh
@@ -369,6 +373,20 @@ if (process.platform === 'linux' && process.versions.bun) {
     assert.equal(denied.status, 1);
     assert.equal(denied.calls.filter((call) => call.startsWith('su ')).length, 1);
     assert.ok(!denied.calls.some((call) => call.startsWith('gh ')));
+  });
+
+  test('fresh PAM stays on the session bus only when the locked daemon is ours', () => {
+    for (const changed of ['', '1']) {
+      const { calls, status, stdout, stderr } = runWallet('stopped', ['--repair'],
+        { MOCK_TTY: '1', REQUIRE_PAM: '1', DAEMON_CHANGED: changed });
+      assert.equal(status, 0, stdout + stderr);
+      const pam = calls.findIndex((s) => s.startsWith('su '));
+      const quit = calls.findIndex((s) => s.includes('QCoreApplication.quit'));
+      assert.ok(pam > 0);
+      assert.equal(quit > 0 && quit < pam, !changed);
+      assert.equal(calls.includes('dbus-run-session'), !!changed);
+      assert.equal(stdout.includes('temporary keyring access'), !!changed);
+    }
   });
 
   test('denied sudo does not block a one-time wallet login when no daemon registers', () => {

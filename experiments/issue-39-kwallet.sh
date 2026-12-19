@@ -160,3 +160,31 @@ done
     kill -0 "$pid"
 '
 test "$(git config --file "$root/.gitconfig" user.email)" = fixture@example.test
+
+# No competing provider. A fresh PAM daemon must stay on the original bus
+# after the CLI exits. Run real gh for both setup and standalone verification.
+rm "$root/gh" "$root/slow" "$root/.gitconfig"
+printf 'http_unix_socket: %s/api.sock\n' "$root" > "$root/.config/gh/config.yml"
+"${sandbox[@]}" CONFIG="$PWD/src/kwallet-config.js" INIT="$init" MODULE="$module kwalletd=$root/daemon" \
+    NO_SUDO=1 dbus-run-session -- bash -eu <<'FIXTURE'
+bun experiments/issue-39-api.mjs &
+api=$!
+cleanup() {
+    kill "$api"
+    wait "$api" || true
+    dbus-send --session --print-reply --dest=org.kde.kwalletd5 /MainApplication org.qtproject.Qt.QCoreApplication.quit
+}
+trap cleanup EXIT
+expect <<'TCL'
+spawn bun --preload $env(HOME)/test.js src/cli.js --repair --verbose
+expect {
+    "Password: " { send "disposable-wallet-fixture\r" }
+    timeout { exit 1 }
+    eof { exit 1 }
+}
+expect eof
+exit [lindex [wait] 3]
+TCL
+test "$(git config --file "$HOME/.gitconfig" user.email)" = fixture@example.test
+bun -e 'import { execFileSync } from "node:child_process"; execFileSync("gh", ["auth", "status"], { stdio: "inherit", timeout: 5000 })'
+FIXTURE
