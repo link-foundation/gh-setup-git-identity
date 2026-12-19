@@ -1,7 +1,7 @@
 #!/bin/bash
 # Run as a non-root user on Ubuntu 24.04 with gh, Bun, dbus-next, libkf5wallet-bin,
 # libqca-qt5-2-plugins, libpam-kwallet5, socat, libsecret-tools, libnss-wrapper,
-# libpam0g-dev and dbus-run-session. PREFIX may point to extracted packages.
+# libpam0g-dev, expect and dbus-run-session. PREFIX may point to extracted packages.
 set -eu
 prefix=${PREFIX:-}
 arch=$(cc -dumpmachine)
@@ -58,26 +58,63 @@ mock.module('node:child_process', () => ({
   ...commands,
   spawnSync(file, args, options) {
     if (file !== '/usr/bin/su') return run(file, args, options);
-    if (process.env.PENDING) throw new Error('Pending PAM login should not need su');
+    if (process.env.PENDING || process.env.NO_SUDO) throw new Error('Unexpected su');
     return run(process.env.HOME + '/session', ['/bin/sh', '-c', args[3], ...args.slice(6)], options);
   }
 }));
 const config = await import(process.env.CONFIG);
 mock.module(process.env.CONFIG, () => ({
-  ...config, configurePam: () => true, suReady: () => true, initScripts: [process.env.INIT]
+  ...config, configurePam: () => !process.env.NO_SUDO, suReady: () => !process.env.NO_SUDO,
+  installedModule: () => process.env.MODULE, initScripts: [process.env.INIT]
 }));
 Object.defineProperty(process.stdin, 'isTTY', { value: true });
 MOCK
+# An enabled Secret Service API alone cannot start a disabled wallet.
+# Reproduce a normal invocation with no pending PAM login first.
+printf '[Wallet]\nEnabled=false\n[org.freedesktop.secrets]\napiEnabled=false\n' > "$root/.config/kwalletrc"
+"${sandbox[@]}" CONFIG="$PWD/src/kwallet-config.js" INIT="$init" \
+    PYTHONPATH="${PYTHONPATH:-}" dbus-run-session -- /usr/bin/python3 \
+    experiments/issue-39-secret-service.py "$(command -v bun)" \
+    --preload "$root/test.js" src/cli.js --verbose
+test "$(git config --file "$root/.gitconfig" user.email)" = fixture@example.test
+rm "$root/.gitconfig"
+
 # Match the report with a competing Secret Service. Try both a pending PAM
 # login and a session that requires fresh authentication via the fixture.
-for pending in 1 ''; do
+for pending in 1 lost-env ''; do
+    session=()
+    if [[ -n $pending ]]; then session+=("$root/session"); fi
+    if [[ $pending == lost-env ]]; then session+=(/usr/bin/env -u PAM_KWALLET5_LOGIN); fi
     "${sandbox[@]}" CONFIG="$PWD/src/kwallet-config.js" INIT="$init" PENDING="$pending" \
         PYTHONPATH="${PYTHONPATH:-}" dbus-run-session -- "/usr/bin/python3" \
-        experiments/issue-39-secret-service.py ${pending:+"$root/session"} "$(command -v bun)" \
+        experiments/issue-39-secret-service.py "${session[@]}" "$(command -v bun)" \
         --preload "$root/test.js" src/cli.js --repair --verbose
     test "$(git config --file "$root/.gitconfig" user.email)" = fixture@example.test
     rm "$root/.gitconfig"
 done
+
+# Run the real unprivileged PAM fallback with a disposable password and a
+# pseudo-terminal. The wrapper supplies the library path for extracted packages.
+cat > "$root/daemon" <<EOF
+#!/bin/sh
+export LD_LIBRARY_PATH="$lib"
+exec "$prefix/usr/bin/kwalletd5" "\$@"
+EOF
+chmod +x "$root/daemon"
+"${sandbox[@]}" CONFIG="$PWD/src/kwallet-config.js" INIT="$init" \
+    MODULE="$module kwalletd=$root/daemon" NO_SUDO=1 PYTHONPATH="${PYTHONPATH:-}" \
+    expect <<'TCL'
+spawn dbus-run-session -- /usr/bin/python3 experiments/issue-39-secret-service.py bun --preload $env(HOME)/test.js src/cli.js --verbose
+expect {
+    "Password: " { send "disposable-wallet-fixture\r" }
+    timeout { exit 1 }
+    eof { exit 1 }
+}
+expect eof
+exit [lindex [wait] 3]
+TCL
+test "$(git config --file "$root/.gitconfig" user.email)" = fixture@example.test
+rm "$root/.gitconfig"
 
 # An early D-Bus activation can also leave a locked kwalletd5 blocking
 # the pending PAM instance from registering on the same bus.

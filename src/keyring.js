@@ -1,11 +1,12 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { load, FAILSAFE_SCHEMA } from 'js-yaml';
 import { environmentTokenVariable } from './index.js';
-import { configurePam, configureUser, initScripts, suReady } from './kwallet-config.js';
+import { configurePam, configureUser, initScripts, installedModule, suReady } from './kwallet-config.js';
 
 const secrets = 'org.freedesktop.secrets';
 const service = 'org.freedesktop.Secret.Service';
@@ -80,43 +81,86 @@ function runOnPrivateBus(mode = 'wallet') {
   process.exit(child.status ?? 1);
 }
 
-async function startDaemon() {
+async function startDaemon(state, verbose) {
   for (const name of ['ksecretd', 'kwalletd6', 'kwalletd5']) {
     const child = spawn(name, [], { stdio: 'ignore', detached: true });
     const started = await new Promise((resolve) => {
       child.once('error', () => resolve(false));
       child.once('spawn', () => resolve(true));
     });
-    if (started) {
-      child.unref();
+    if (!started) continue;
+    child.unref();
+    state = await waitForService(child);
+    if (state.owner && !state.otherProvider) {
       console.log(`Started ${name} with QT_QPA_PLATFORM=offscreen`);
-      return;
+      return state;
     }
+    if (verbose) {
+      const outcome = child.signalCode || (child.exitCode === null ? 'still running' : `exit ${child.exitCode}`);
+      console.log(`${name} did not register the Secret Service (${outcome}).`);
+    }
+    if (state.owner || state.running === undefined) return state;
   }
-  console.warn('Could not start ksecretd, kwalletd6 or kwalletd5.');
+  console.warn('No KWallet daemon registered the Secret Service. Check that ksecretd, kwalletd6 or kwalletd5 is installed with Secret Service support.');
+  return state;
 }
 
-async function waitForService() {
+async function waitForService(child) {
   let state;
   for (let i = 0; i < 10; i++) {
     await delay(150);
     state = inspectWallet();
-    if (state.owner || state.running === undefined) break;
+    if (state.owner || state.running === undefined || child?.exitCode != null || child?.signalCode) break;
   }
   return state;
 }
 
-// A session predating PAM setup has no login secret to forward. Let su
-// authenticate the same user directly on the terminal. Only the installed
-// helper runs in the new PAM session. Never read or pipe the user's password.
-function initWithSu(init) {
+// Some shells drop PAM_KWALLET5_LOGIN while the login daemon is still
+// waiting. Only discover sockets in the user's private runtime directory.
+// pam_kwallet_init forwards its environment, so limit what we send there.
+function pendingLogin() {
+  const env = process.env;
+  if (env.PAM_KWALLET5_LOGIN) return env;
+  const uid = process.getuid();
+  const runtime = env.XDG_RUNTIME_DIR || `/run/user/${uid}`;
+  const path = join(runtime, 'kwallet5.socket');
+  try {
+    const dir = lstatSync(runtime);
+    if (!dir.isDirectory() || dir.uid !== uid || (dir.mode & 0o077)) return;
+    const socket = lstatSync(path);
+    if (!socket.isSocket() || socket.uid !== uid) return;
+  } catch {
+    return;
+  }
+  const login = { PAM_KWALLET5_LOGIN: path, XDG_RUNTIME_DIR: runtime };
+  for (const key of ['HOME', 'USER', 'PATH', 'LANG', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'LD_LIBRARY_PATH',
+    'QT_QPA_PLATFORM', 'DBUS_SESSION_BUS_ADDRESS']) {
+    if (env[key]) login[key] = env[key];
+  }
+  return login;
+}
+
+// A session predating PAM setup has no login secret to forward. Prefer the
+// system's su stack. Without permission to configure it, the installed wallet
+// module can still run as the current user in a private PAM transaction.
+function initWithPam(init, login) {
   const env = { ...process.env };
   delete env.PAM_KWALLET5_LOGIN;
-  console.log('KWallet needs a fresh password login. su may ask for your Linux login password.');
-  const result = spawnSync('/usr/bin/su', [
-    '-s', '/bin/sh', '-c', 'test -n "$PAM_KWALLET5_LOGIN" && exec "$1"', '--', userInfo().username, 'sh', init
-  ], { env, stdio: 'inherit', timeout: 60000 });
-  if (result.status !== 0) console.warn('Could not start a KWallet PAM session with su.');
+  const options = { env, stdio: 'inherit', timeout: 60000 };
+  let result;
+  if (login === 'su') {
+    console.log('KWallet needs a fresh password login. su may ask for your Linux login password.');
+    result = spawnSync('/usr/bin/su', [
+      '-s', '/bin/sh', '-c', 'test -n "$PAM_KWALLET5_LOGIN" && exec "$1"', '--', userInfo().username, 'sh', init
+    ], options);
+  } else {
+    console.log('Unlocking KWallet for this run. Enter the wallet password at the PAM prompt.');
+    result = spawnSync('/usr/bin/python3', [
+      '-IS', fileURLToPath(new URL('./kwallet-pam.py', import.meta.url)), login, init
+    ], { ...options, timeout: 70000 }); // Allow PAM time to restore terminal echo after its 60s deadline.
+    if (result.error?.code === 'ENOENT') console.warn('The private PAM session requires /usr/bin/python3.');
+  }
+  if (result.status !== 0) console.warn('Could not start a KWallet PAM session.');
   return result.status === 0;
 }
 
@@ -138,22 +182,23 @@ async function unlockCollection({ owner, collection, daemon }) {
   return inspectWallet();
 }
 
-export async function unlock(state, useSu = false) {
+export async function unlock(state, freshLogin = false, verbose = false) {
   process.env.QT_QPA_PLATFORM = 'offscreen';
   // A PAM-started daemon is already waiting for its environment. Give it
   // priority over a new instance, which would have no login password.
   const init = initScripts.find((file) => existsSync(file));
-  if (useSu) {
-    if (!init || !initWithSu(init)) return state;
+  const login = !freshLogin && init && pendingLogin();
+  if (freshLogin) {
+    if (!init || !initWithPam(init, freshLogin)) return state;
     state = await waitForService();
-  } else if (init && process.env.PAM_KWALLET5_LOGIN) {
+  } else if (login) {
     console.log('Completing KWallet PAM initialization for this session...');
-    const result = spawnSync(init, [], { stdio: 'ignore', timeout: 3000, killSignal: 'SIGKILL' });
+    const result = spawnSync(init, [], { env: login, stdio: 'ignore', timeout: 3000, killSignal: 'SIGKILL' });
+    if (verbose && result.status !== 0) console.log(`KWallet PAM initialization failed (${result.error?.code ?? result.signal ?? result.status}).`);
     state = result.status === 0 ? await waitForService() : inspectWallet();
   }
-  if (!useSu && state.running === false && !state.owner) {
-    await startDaemon();
-    state = await waitForService();
+  if (!freshLogin && state.running === false && !state.owner) {
+    state = await startDaemon(state, verbose);
   }
   if (state.status === 'locked' && !state.otherProvider) {
     state = await unlockCollection(state);
@@ -212,26 +257,29 @@ export async function prepareKeyring(config) {
     // registering. Route the one-shot init to a fresh bus before using it,
     // but only if the existing daemon confirms the native wallet is closed.
     if (!privateBus) {
-      const blockedLogin = wallet && env.PAM_KWALLET5_LOGIN && state.status === 'locked' &&
+      const blockedLogin = wallet && state.status === 'locked' && pendingLogin() &&
         nativeLock(state.owner, state.daemon);
       if (state.noBus || state.nativeLocked || blockedLogin) runOnPrivateBus();
     }
     const freshLogin = privateBus === 'pam';
-    const canUseSu = () => wallet && process.stdin.isTTY && !config.withToken &&
-      initScripts.some((file) => existsSync(file)) && suReady();
+    function loginMethod() {
+      if (!wallet || !process.stdin.isTTY || config.withToken || !initScripts.some((file) => existsSync(file))) return;
+      if (suReady()) return 'su';
+      if (process.getuid()) return installedModule();
+    }
     if (!freshLogin) {
       configureUser(home, configDir);
       configurePam();
     }
     const emptyBus = privateBus && state.running === false && !state.owner;
-    state = await unlock(state, freshLogin && emptyBus && canUseSu());
+    state = await unlock(state, freshLogin && emptyBus && loginMethod(), verbose);
     if (emptyBus && state.owner && !state.otherProvider) {
       // kwalletd5 can outlive dbus-run-session. Quit only the unique owner
       // that appeared on our previously empty private bus during unlock.
       process.once('exit', () => call(state.owner, '/MainApplication', 'org.qtproject.Qt.QCoreApplication.quit'));
     }
     console.log(`KWallet after automatic setup: ${state.status}.`);
-    if (!freshLogin && !state.otherProvider && state.status === 'locked' && canUseSu()) {
+    if (!freshLogin && !state.otherProvider && !state.inconclusive && state.status !== 'unlocked' && loginMethod()) {
       // Older kwalletd releases cannot take over an already registered name.
       runOnPrivateBus('pam');
     }

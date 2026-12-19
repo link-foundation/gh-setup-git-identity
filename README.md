@@ -324,7 +324,9 @@ Use `--dry-run` to preview identity changes with an existing login. It skips log
 
 On SSH and TTY sessions without X11 or Wayland, the CLI checks the selected host in `gh/hosts.yml` before invoking `gh`. An active inline token or a matching environment token bypasses the check. For a keyring login it uses `dbus-send` to check the session bus, Secret Service owner and default collection lock. Run `gh-setup-git-identity --verify --verbose` for diagnostics. Verification and dry runs leave KWallet and PAM unchanged.
 
-When KWallet is locked or unavailable, setup and `--repair` automatically enable the Secret Service API in `~/.config/kwalletrc`. They add a headless-only Qt and PAM initialization block to `~/.profile` and `~/.bashrc`. The CLI configures the installed KWallet PAM module for password logins in the existing `/etc/pam.d/sshd`, `login` and `su` stacks. This affects all users of those services. It tries direct writes and then noninteractive `sudo -n`.
+When KWallet is locked or unavailable, setup and `--repair` enable the Secret Service API in `~/.config/kwalletrc`. They also re-enable the daemon if `[Wallet]` or `[KSecretD]` has `Enabled=false`. These settings persist for desktop sessions too. The CLI adds a headless-only Qt and PAM initialization block to `~/.profile` and `~/.bashrc`.
+
+For future password logins the CLI configures the installed KWallet PAM module in the existing `/etc/pam.d/sshd`, `login` and `su` stacks. This affects all users of those services. It tries direct writes and then noninteractive `sudo -n`.
 
 If permission is denied, run the following in the same terminal. This uses sudo's credential cache for the system edits and works with a user-local Bun install even when `sudo gh-setup-git-identity` reports `command not found`.
 
@@ -333,9 +335,11 @@ sudo -v && gh-setup-git-identity --configure-kwallet-pam
 gh-setup-git-identity
 ```
 
-The CLI finishes any pending `pam_kwallet_init`, starts a missing daemon with `QT_QPA_PLATFORM=offscreen` and checks the lock again after requesting an unlock. If another locked service owns the bus name and KWallet is stopped, the CLI tries the existing wallet on a private bus using `dbus-run-session`. It also uses a private bus when a locked KWallet daemon would block a pending PAM login. The original service stays running. The private bus lasts for this invocation only.
+For the current session, the CLI first tries to finish a pending PAM login with `pam_kwallet_init`. If the shell dropped `PAM_KWALLET5_LOGIN`, the CLI looks for the user's `kwallet5.socket` in the private runtime directory. A pending login with a matching password can unlock KWallet without another prompt.
 
-A matching login password lets PAM unlock the wallet. If no usable login material remains, the CLI can start one fresh PAM session using `su` as the current user. This requires a terminal, the KWallet PAM module configured for `su`, and an installed `pam_kwallet_init`. Only `su` asks for the Linux login password. The CLI never reads it. Without a terminal or with `--with-token`, the CLI skips `su`. If the wallet stays locked, start a password login with PAM enabled or unlock it on the desktop.
+The CLI starts a missing daemon with `QT_QPA_PLATFORM=offscreen` and verifies that it registered the Secret Service before reporting success. If a candidate exits without registering, the CLI tries the next installed daemon. Use `--verbose` to see startup outcomes. When another locked provider owns the bus name and KWallet is stopped, or an early daemon blocks a pending login, the CLI uses `dbus-run-session` for this invocation. The original service stays running.
+
+If the wallet still needs a password, the CLI tries one fresh PAM session on a terminal. A configured `su` prompts for the current user's Linux password. When permission to configure `su` is unavailable, the KWallet PAM module can prompt for the wallet password directly. This fallback runs as the current user with a temporary PAM configuration and socket. It requires `/usr/bin/python3`, Linux-PAM with `pam_start_confdir`, `libpam_misc`, the KWallet PAM module and `pam_kwallet_init`. PAM handles password input. The CLI skips interactive recovery with `--with-token` or without a terminal.
 
 Use `--no-keyring-fix` to skip automatic changes and unlocking independently of `--no-auto-login`. A persistent lock stops setup without starting GitHub login. If a probe is inconclusive or the service stops responding later, a 15-second deadline on `gh auth status` prevents an indefinite wait.
 
@@ -566,6 +570,7 @@ gh-setup-git-identity/
 │   ├── index.js          # Core library
 │   ├── keyring.js        # Headless Secret Service checks and unlock
 │   ├── kwallet-config.js # User and PAM configuration
+│   ├── kwallet-pam.py    # One-time, unprivileged KWallet PAM session
 │   └── cli.js            # CLI interface
 ├── test/
 │   ├── index.test.js     # Library tests

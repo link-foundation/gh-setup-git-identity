@@ -1,5 +1,6 @@
 import { test, assert } from 'test-anywhere';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,6 +30,14 @@ test('enabling the API preserves unrelated keys, sections and comments', () => {
   assert.equal(enabled, text.replace('apiEnabled = false', 'apiEnabled=true'));
   assert.equal(enableSecretService(enabled), enabled);
   assert.equal(enableSecretService(''), '[org.freedesktop.secrets]\napiEnabled=true\n');
+});
+
+test('enable disabled daemons even when the Secret Service API is already enabled', () => {
+  const text = '[Wallet]\nEnabled=false\n[KSecretD]\nEnabled = no\n[Other]\nEnabled=false\n';
+  const enabled = enableSecretService(text);
+  assert.equal(enabled, '[Wallet]\nEnabled=true\n[KSecretD]\nEnabled=true\n[Other]\nEnabled=false\n[org.freedesktop.secrets]\napiEnabled=true\n');
+  assert.equal(enableSecretService(enabled), enabled);
+  assert.equal(enableSecretService(text + '[org.freedesktop.secrets]\napiEnabled=true\n'), enabled);
 });
 
 test('PAM rules are idempotent and only missing flags are added', () => {
@@ -132,7 +141,7 @@ function runWallet(wallet, args = [], env = {}, files = {}) {
     entrypoint: ['--preload', preload, cliPath],
     env: {
       DISPLAY: '', WAYLAND_DISPLAY: '', DBUS_SESSION_BUS_ADDRESS: 'unix:path=<home>/bus',
-      PAM_KWALLET5_LOGIN: '', XDG_DATA_HOME: '<home>/.local/share', WALLET: wallet, ...env
+      PAM_KWALLET5_LOGIN: '', XDG_RUNTIME_DIR: '<home>/run', XDG_DATA_HOME: '<home>/.local/share', WALLET: wallet, ...env
     },
     files: {
       '.config/gh/hosts.yml': hosts,
@@ -167,11 +176,19 @@ else
 fi
 exec "$@"
 `, { mode: 0o755 });
-      writeFileSync(join(bin, 'ksecretd'), `#!/bin/sh
-echo "ksecretd $QT_QPA_PLATFORM" >> "$MOCK_CALLS"
+      for (const daemon of ['ksecretd', 'kwalletd6', 'kwalletd5']) {
+        writeFileSync(join(bin, daemon), `#!/bin/sh
+echo "${daemon} $QT_QPA_PLATFORM" >> "$MOCK_CALLS"
+if [ -n "$ONLY_DAEMON" ] && [ "$ONLY_DAEMON" != "${daemon}" ]; then exit 0; fi
 touch "$HOME/started"
 `, { mode: 0o755 });
+      }
       writeFileSync(join(home, 'pam_kwallet_init'), `#!/bin/sh
+case "$PAM_KWALLET5_LOGIN" in
+  */kwallet5.socket)
+    test -z "$UNRELATED_SECRET" && test "$QT_QPA_PLATFORM" = offscreen && touch "$HOME/open"
+    exit $? ;;
+esac
 echo "pam_kwallet_init $QT_QPA_PLATFORM" >> "$MOCK_CALLS"
 [ "$PAM_KWALLET5_LOGIN" != stale ] || exit 1
 touch "$HOME/open"
@@ -185,6 +202,17 @@ touch "$HOME/open"
 }
 
 if (process.platform === 'linux' && process.versions.bun) {
+  test('a successful process exit without Secret Service registration tries the next daemon', () => {
+    const { status, stderr, stdout, calls, inspected } = runWallet('conflict', ['--verbose'],
+      { ONLY_DAEMON: 'kwalletd5' }, { '.config/kwalletrc': '[Wallet]\nEnabled=false\n' });
+    assert.equal(status, 0, stdout + stderr);
+    assert.ok(inspected[4].includes('[Wallet]\nEnabled=true'));
+    assert.ok(stdout.includes('ksecretd did not register the Secret Service (exit 0)'));
+    assert.ok(!stdout.includes('Started ksecretd') && stdout.includes('Started kwalletd5'));
+    assert.deepEqual(calls.filter((s) => s.endsWith(' offscreen')), ['ksecretd offscreen', 'kwalletd6 offscreen', 'kwalletd5 offscreen']);
+    assert.deepEqual(loginCalls(calls), []);
+  });
+
   test('a locked Secret Service without a KDE owner uses the saved KWallet on a private bus', () => {
     for (const args of [[], ['--repair']]) {
       const { calls, status, inspected, stdout, stderr } = runWallet('conflict', [...args, '--verbose']);
@@ -237,6 +265,36 @@ if (process.platform === 'linux' && process.versions.bun) {
     assert.equal(denied.status, 1);
     assert.equal(denied.calls.filter((call) => call.startsWith('su ')).length, 1);
     assert.ok(!denied.calls.some((call) => call.startsWith('gh ')));
+  });
+
+  test('denied sudo does not block a one-time wallet login when no daemon registers', () => {
+    const env = { MOCK_TTY: '1', NO_SUDO: '1', ONLY_DAEMON: 'none', PAM_KWALLET5_LOGIN: 'stale' };
+    for (const args of [[], ['--repair']]) {
+      const { calls, status, stdout, stderr, inspected } = runWallet('conflict', args, env);
+      assert.equal(status, 0, stdout + stderr);
+      assert.ok(stderr.includes('sudo -v && gh-setup-git-identity --configure-kwallet-pam'));
+      assert.ok(!stdout.includes('Started kwalletd5'));
+      const login = calls.findIndex((call) => call.startsWith('wallet-pam pam_kwallet5.so '));
+      const gh = calls.findIndex((call) => call.startsWith('gh auth status'));
+      assert.ok(login > calls.indexOf('kwalletd5 offscreen') && login < calls.lastIndexOf('pam_kwallet_init offscreen') && login < gh);
+      assert.ok(!calls.some((call) => call.startsWith('su ')));
+      assert.deepEqual(loginCalls(calls), []);
+      assert.equal(configCalls(calls).length, 2);
+      assert.deepEqual(inspected.slice(0, 2), [hosts, 'saved wallet']);
+      assert.deepEqual(inspected.slice(5), ['@include common-auth\n', '@include common-auth\n',
+        'auth optional pam_kwallet5.so\nsession optional pam_kwallet5.so auto_start\n']);
+    }
+  });
+
+  test('a private PAM login requires a terminal and stops after one failed attempt', () => {
+    for (const [args, env, attempts] of [[[], {}, 0], [['--with-token'], { MOCK_TTY: '1' }, 0],
+      [[], { MOCK_TTY: '1', PAM_DENIED: '1' }, 1]]) {
+      const { status, calls, stderr } = runWallet('conflict', args, { NO_SUDO: '1', REQUIRE_PAM: '1', ...env });
+      assert.equal(status, 1, stderr);
+      assert.equal(calls.filter((call) => call.startsWith('wallet-pam ')).length, attempts);
+      assert.ok(!calls.some((call) => /^(gh |su )/.test(call)));
+      assert.ok(stderr.includes('left intact'));
+    }
   });
 
   test('complete a pending Secret Service request only for a natively open wallet', () => {
@@ -296,6 +354,29 @@ if (process.platform === 'linux' && process.versions.bun) {
     assert.equal(status, 0, stderr);
     assert.ok(calls.includes('pam_kwallet_init offscreen'));
     assert.ok(!calls.some((call) => call.includes('.Unlock') || call.startsWith('ksecretd')));
+  });
+
+  test('recover a missing PAM variable only from a private runtime socket', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wallet-runtime-'));
+    const server = createServer();
+    try {
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(join(dir, 'kwallet5.socket'), resolve);
+      });
+      const env = { XDG_RUNTIME_DIR: dir, UNRELATED_SECRET: 'do-not-forward', REQUIRE_PAM: '1' };
+      const result = runWallet('early', [], env);
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+      assert.ok(result.stdout.includes('Completing KWallet PAM initialization'));
+      assert.ok(!result.calls.some((call) => /^(su |wallet-pam |ksecretd)|\.Unlock/.test(call)));
+      chmodSync(dir, 0o755);
+      const shared = runWallet('early', [], env);
+      assert.equal(shared.status, 1);
+      assert.ok(!shared.stdout.includes('Completing KWallet PAM initialization'));
+    } finally {
+      server.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('an early locked daemon does not consume the pending PAM login on the wrong bus', () => {

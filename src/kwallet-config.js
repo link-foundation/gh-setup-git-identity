@@ -21,14 +21,28 @@ function readOptional(path) {
 export function enableSecretService(text) {
   const section = '[org.freedesktop.secrets]';
   const lines = text.split('\n');
-  const start = lines.findIndex((line) => line.trim() === section);
-  if (start === -1) return text + (text && !text.endsWith('\n') ? '\n' : '') + section + '\napiEnabled=true\n';
+  let group;
+  let start = -1;
   let found = false;
-  for (let i = start + 1; i < lines.length && !/^\s*\[/.test(lines[i]); i++) {
-    if (/^\s*apiEnabled\s*=/.test(lines[i])) {
+  for (const [i, line] of lines.entries()) {
+    if (/^\s*\[/.test(line)) {
+      group = line.trim();
+      if (group === section) start = i;
+    }
+    // Both daemons can exit immediately, even with the API enabled. Leave
+    // their default-on switches implicit unless explicitly disabled.
+    if ((group === '[Wallet]' || group === '[KSecretD]') && /^\s*Enabled\s*=\s*(false|no|off|0)\s*$/i.test(line)) {
+      lines[i] = 'Enabled=true';
+    }
+    if (group === section && /^\s*apiEnabled\s*=/.test(line)) {
       lines[i] = 'apiEnabled=true';
       found = true;
     }
+  }
+  if (start === -1) {
+    if (lines.at(-1) === '') lines.pop();
+    lines.push(section, 'apiEnabled=true', '');
+    return lines.join('\n');
   }
   if (!found) lines.splice(start + 1, 0, 'apiEnabled=true');
   return lines.join('\n');
@@ -56,7 +70,7 @@ export function configureUser(home, configDir, log = console.log) {
   const updated = enableSecretService(original);
   if (updated !== original) {
     writeFileSync(rc, updated, { mode: 0o600 });
-    log(`Enabled the Secret Service API in ${rc}`);
+    log(`Enabled KWallet and the Secret Service API in ${rc}`);
   }
   for (const name of ['.profile', '.bashrc']) {
     const file = join(home, name);
@@ -68,7 +82,7 @@ export function configureUser(home, configDir, log = console.log) {
   }
 }
 
-function installedModule() {
+export function installedModule() {
   const dirs = ['/usr/lib/security', '/usr/lib64/security', '/lib/security', '/lib64/security'];
   for (const name of readdirSync('/usr/lib')) {
     if (name.includes('-linux-')) dirs.push(join('/usr/lib', name, 'security'));
