@@ -49,7 +49,8 @@ test('PAM rules are idempotent and only missing flags are added', () => {
 test('PAM escalates only with noninteractive sudo and gives recovery instructions on denial', () => {
   const dir = mkdtempSync(join(tmpdir(), 'wallet-pam-'));
   try {
-    writeFileSync(join(dir, 'sshd'), '@include common-auth\n');
+    const services = ['sshd', 'login', 'su'];
+    for (const service of services) writeFileSync(join(dir, service), '@include common-auth\n');
     for (const allow of [false, true]) {
       const calls = [];
       const warnings = [];
@@ -66,8 +67,10 @@ test('PAM escalates only with noninteractive sudo and gives recovery instruction
         assert.deepEqual(calls[2], ['/usr/bin/sudo', '-n', ...calls[0]]);
         assert.equal(warnings.length, 0);
       } else {
-        assert.equal(calls.length, 2);
-        assert.ok(warnings[0].includes('sshd') && warnings[0].includes('sudo -v && gh-setup-git-identity'));
+        assert.equal(calls.length, services.length + 1);
+        assert.equal(warnings.length, 1);
+        for (const service of services) assert.ok(warnings[0].includes(join(dir, service)));
+        assert.ok(warnings[0].includes('sudo -v && gh-setup-git-identity'));
       }
     }
   } finally {
@@ -77,7 +80,24 @@ test('PAM escalates only with noninteractive sudo and gives recovery instruction
 
 const dbus = `#!/bin/sh
 echo "dbus-send $*" >> "$MOCK_CALLS"
+if [ "$WALLET" = gnome ]; then
+  case "$*" in
+    *ListNames*) echo 'string "org.freedesktop.secrets" string "org.gnome.keyring"' ;;
+    *GetNameOwner*)
+      if [ "$NEW_OWNER" ] && [ -f "$HOME/open" ]; then echo 'string ":1.78"'
+      else echo 'string ":1.77"'; fi ;;
+    *Properties.Get*Collections*)
+      if [ "$LOGIN_COLLECTION" ]; then echo 'object path "/org/freedesktop/secrets/collection/login"'; fi ;;
+    *ReadAlias*) echo 'object path "/org/freedesktop/secrets/collection/Default_5fkeyring"' ;;
+    *Properties.Get*Locked*)
+      if [ -e "$HOME/open" ]; then echo 'variant boolean false'; else echo 'variant boolean true'; fi ;;
+    *Unlock*) [ "$REFUSE" ] || touch "$HOME/open" ;;
+    *) exit 1 ;;
+  esac
+  exit 0
+fi
 if { [ "$WALLET" = early ] || [ "$WALLET" = foreign ]; } && [ "$DBUS_SESSION_BUS_ADDRESS" = private ]; then WALLET=pending; fi
+if [ "$WALLET" = stopped ] && [ "$DBUS_SESSION_BUS_ADDRESS" = private ]; then WALLET=pending; fi
 if [ "$WALLET" = native-only ] && [ "$DBUS_SESSION_BUS_ADDRESS" != private ] && [ "$DBUS_SESSION_BUS_ADDRESS" != pam ]; then WALLET=conflict; fi
 if [ "$WALLET" = conflict ] || [ "$WALLET" = disabled ] || [ "$WALLET" = stale ]; then
   if [ "$DBUS_SESSION_BUS_ADDRESS" = private ]; then
@@ -114,7 +134,7 @@ case "$*" in
       exit 0
     fi
     [ "$WALLET" != inconclusive ] || exit 1
-    if [ "$WALLET" != stopped ] || [ -e "$HOME/started" ]; then
+    if [ "$WALLET" != stopped ] || [ -e "$HOME/started" ] || [ -e "$HOME/open" ]; then
       echo 'string "org.kde.kwalletd6" string "org.freedesktop.secrets"'
     else
       echo 'string "org.freedesktop.DBus"'
@@ -123,6 +143,9 @@ case "$*" in
     if [ "$WALLET" = foreign ]; then echo 'string ":1.99"'
     else echo 'string ":1.43"'; fi ;;
   *GetNameOwner*) echo 'string ":1.43"' ;;
+  *GetConnectionUnixProcessID*)
+    if [ "$DAEMON_CHANGED" ]; then echo "uint32 1"; else echo "uint32 $(cat "$HOME/started")"; fi ;;
+  *QCoreApplication.quit*) rm -f "$HOME/started" ;;
   *ReadAlias*)
     [ "$WALLET" != stuck ] || exit 1
     echo 'object path "/org/freedesktop/secrets/collection/kdewallet"' ;;
@@ -168,6 +191,12 @@ echo "kwallet-query $*" >> "$MOCK_CALLS"
 test -e "$HOME/open" && test "$QT_QPA_PLATFORM" = offscreen || exit 1
 echo 'sensitive-fixture' >&2
 [ -z "$QUERY_FAILURE" ] || exit 4
+if [ "$EMPTY_NAMED" ]; then
+  case "$4" in
+    "Password for 'me'"*) exit 0 ;;
+  esac
+fi
+if [ "$INVALID_OUTPUT" ]; then echo "not a sensitive-fixture credential"; exit 0; fi
 echo sensitive-fixture
 `, { mode: 0o755 });
         writeFileSync(join(bin, 'gh'), `#!/bin/sh
@@ -177,7 +206,9 @@ if [ "$EXPECTED" = enterprise ]; then
 else
   test "$GH_TOKEN" = sensitive-fixture || exit 1
 fi
-if [ "$1" = api ]; then echo fixture; fi
+if [ "$1" = api ]; then
+  if [ "$2" = user ] && [ -z "$MISMATCH" ]; then echo me; else echo fixture; fi
+fi
 `, { mode: 0o755 });
         writeFileSync(join(bin, 'git'), `#!/bin/sh
 echo "git $*" >> "$MOCK_CALLS"
@@ -196,6 +227,11 @@ if [ "$1" = api ]; then echo fixture; fi
 `, { mode: 0o755 });
       }
       writeFileSync(join(bin, 'dbus-send'), dbus, { mode: 0o755 });
+      writeFileSync(join(bin, 'busctl'), `#!/bin/sh
+echo "busctl $*" >> "$MOCK_CALLS"
+if [ "$NO_MATCH" ] || [ "$SLOT" != "\${13}" ]; then echo 'ao 0'
+else echo "ao 1 \\"$5/1\\""; fi
+`, { mode: 0o755 });
       writeFileSync(join(bin, 'dbus-run-session'), `#!/bin/sh
 echo "dbus-run-session" >> "$MOCK_CALLS"
 test "$1" = -- || exit 1
@@ -212,7 +248,7 @@ exec "$@"
 echo "${daemon} $QT_QPA_PLATFORM" >> "$MOCK_CALLS"
 if [ -n "$ONLY_DAEMON" ] && [ "$ONLY_DAEMON" != "${daemon}" ]; then exit 0; fi
 if [ "$SLOW_START" ]; then sleep 2; fi
-touch "$HOME/started"
+echo $$ > "$HOME/started"
 `, { mode: 0o755 });
       }
       writeFileSync(join(home, 'pam_kwallet_init'), `#!/bin/sh
@@ -234,6 +270,50 @@ touch "$HOME/open"
 }
 
 if (process.platform === 'linux' && process.versions.bun) {
+  test('unlock the matching GNOME collection on the original bus, preferring login over default like gh', () => {
+    const yaml = 'github.com:\n  user: me\n  users:\n    me:\n';
+    for (const [args, env, collection, config = yaml] of [
+      [[], { SLOT: 'me' }, 'Default_5fkeyring'],
+      [[], { SLOT: 'me' }, 'Default_5fkeyring', hosts],
+      [['--repair'], { LOGIN_COLLECTION: '1' }, 'login']
+    ]) {
+      const { calls, stdout, stderr, status, inspected } = runWallet('gnome', args, env, { '.config/gh/hosts.yml': config });
+      assert.equal(status, 0, stdout + stderr);
+      const lookup = calls.findIndex((s) => s.startsWith('busctl ') && s.includes('service gh:github.com username me'));
+      const unlock = calls.findIndex((s) => s.includes('.Unlock array:objpath:/org/freedesktop/secrets/collection/' + collection));
+      const check = calls.findLastIndex((s) => s.includes('string:Locked'));
+      assert.ok(lookup > 0 && lookup < unlock && unlock < check && check < calls.findIndex((s) => s.startsWith('gh ')), calls.join('\n'));
+      if (env.LOGIN_COLLECTION) {
+        assert.ok(!calls.some((s) => s.includes('ReadAlias')));
+        assert.ok(calls.some((s) => s.endsWith('service gh:github.com username ')));
+      }
+      assert.ok(!calls.some((s) => /dbus-run-session|kwallet-query|auth login|^su |wallet-pam/.test(s)));
+      assert.deepEqual(inspected.slice(2, 6), ['# keep', null, null, '@include common-auth\n']);
+    }
+  });
+
+  test('GNOME recovery respects opt-outs, identity, terminal restrictions and owner changes', () => {
+    for (const [args, env, unlock] of [
+      [['--verify']], [['--dry-run']], [['--no-keyring-fix']], [[], { GH_SETUP_GIT_IDENTITY_NO_KEYRING_FIX: 'true' }],
+      [[], { NO_MATCH: '1', XDG_DATA_HOME: '<home>/empty' }], [[], { NEW_OWNER: '1' }, true],
+      [[], { REFUSE: '1' }, true], [['--with-token'], { REFUSE: '1', MOCK_TTY: '1' }, true]
+    ]) {
+      const { calls, status } = runWallet('gnome', args, env);
+      assert.equal(status, 1);
+      assert.equal(calls.some((s) => s.includes('.Unlock')), !!unlock);
+      assert.ok(!calls.some((s) => /^(gh |dbus-run-session|kwallet-query|wallet-pam)|Prompt.Prompt|GetConnectionUnixProcessID/.test(s)));
+    }
+  });
+
+  test('an unlocked empty GNOME collection still allows first-time GitHub login', () => {
+    const { status, stderr, calls } = runWallet('gnome', [], {
+      NO_MATCH: '1', XDG_DATA_HOME: '<home>/empty', MOCK_SCENARIO: 'fresh-login'
+    }, { open: '', '.config/gh/hosts.yml': 'github.com:\n  git_protocol: https\n' });
+    assert.equal(status, 0, stderr);
+    assert.equal(loginCalls(calls).length, 1);
+    assert.ok(!calls.some((s) => /busctl |dbus-run-session|\.Unlock/.test(s)));
+  });
+
   test('a successful process exit without Secret Service registration tries the next daemon', () => {
     const { status, stderr, stdout, calls, inspected } = runWallet('conflict', ['--verbose'],
       { ONLY_DAEMON: 'kwalletd5' }, { '.config/kwalletrc': '[Wallet]\nEnabled=false\n' });
@@ -308,6 +388,20 @@ if (process.platform === 'linux' && process.versions.bun) {
     assert.ok(!denied.calls.some((call) => call.startsWith('gh ')));
   });
 
+  test('fresh PAM stays on the session bus only when the locked daemon is ours', () => {
+    for (const changed of ['', '1']) {
+      const { calls, status, stdout, stderr } = runWallet('stopped', ['--repair'],
+        { MOCK_TTY: '1', REQUIRE_PAM: '1', DAEMON_CHANGED: changed });
+      assert.equal(status, 0, stdout + stderr);
+      const pam = calls.findIndex((s) => s.startsWith('su '));
+      const quit = calls.findIndex((s) => s.includes('QCoreApplication.quit'));
+      assert.ok(pam > 0);
+      assert.equal(quit > 0 && quit < pam, !changed);
+      assert.equal(calls.includes('dbus-run-session'), !!changed);
+      assert.equal(stdout.includes('temporary keyring access'), !!changed);
+    }
+  });
+
   test('denied sudo does not block a one-time wallet login when no daemon registers', () => {
     const env = { MOCK_TTY: '1', NO_SUDO: '1', ONLY_DAEMON: 'none', PAM_KWALLET5_LOGIN: 'stale' };
     for (const args of [[], ['--repair']]) {
@@ -349,8 +443,22 @@ if (process.platform === 'linux' && process.versions.bun) {
     }
   });
 
+  test('empty successful kwallet-query output falls back only to the active host slot and checks the account', () => {
+    const yaml = 'github.com:\n  user: me\n  users:\n    me:\n    other:\n';
+    for (const extra of [{}, { INVALID_OUTPUT: '1' }, { MISMATCH: '1' }]) {
+      const { calls, status, stdout, stderr } = runWallet('native-only', ['--verbose'],
+        { PAM_KWALLET5_LOGIN: 'pending', EMPTY_NAMED: '1', ...extra }, { '.config/gh/hosts.yml': yaml });
+      assert.deepEqual(calls.filter((s) => s.startsWith('kwallet-query')), ['me', ''].map((name) =>
+        "kwallet-query -f Secret Service -r Password for '" + name + "' on 'gh:github.com' kdewallet"));
+      assert.ok(!/sensitive-fixture|exit 0|auth login/.test(stdout + stderr + calls.join('\n')));
+      assert.equal(status, extra.INVALID_OUTPUT || extra.MISMATCH ? 1 : 0, stdout + stderr);
+      if (extra.INVALID_OUTPUT) assert.ok(!calls.some((s) => s.startsWith('gh ')));
+      assert.equal(configCalls(calls).length, status === 0 ? 2 : 0);
+    }
+  });
+
   test('reuse an open native wallet alongside a locked provider without switching buses', () => {
-    const { status, stderr, stdout, calls, inspected } = runWallet('foreign', ['--verbose'], {}, { open: '' });
+    const { status, stderr, stdout, calls, inspected } = runWallet('foreign', ['--verbose'], { EMPTY_NAMED: '1' }, { open: '' });
     assert.equal(status, 0, stdout + stderr);
     // Single-account gh stored its active credential with an empty username.
     assert.ok(calls.includes("kwallet-query -f Secret Service -r Password for '' on 'gh:github.com' kdewallet"));
@@ -368,10 +476,20 @@ if (process.platform === 'linux' && process.versions.bun) {
     for (const env of [{}, { PAM_KWALLET5_LOGIN: 'pending', QUERY_FAILURE: '1', MOCK_TTY: '1' }]) {
       const { calls, status, stdout, stderr } = runWallet('native-only', ['--verbose'], env);
       assert.equal(status, 1);
-      assert.equal(calls.filter((s) => s.startsWith('kwallet-query')).length, env.QUERY_FAILURE ? 1 : 0);
+      assert.equal(calls.filter((s) => s.startsWith('kwallet-query')).length, env.QUERY_FAILURE ? 2 : 0);
       assert.ok(!calls.some((s) => /^(gh |su |wallet-pam )/.test(s)));
       assert.ok(!(stdout + stderr).includes('sensitive-fixture') && stderr.includes('left intact'));
+      assert.ok(!stderr.includes('Stack trace'));
     }
+  });
+
+  test('interrupting private PAM exits quietly with 130 and never calls gh', () => {
+    const { status, calls, stdout, stderr } = runWallet('conflict', ['--verbose'],
+      { MOCK_TTY: '1', REQUIRE_PAM: '1', NO_SUDO: '1', PAM_INTERRUPT: '1' });
+    assert.equal(status, 130, stdout + stderr);
+    assert.equal(calls.filter((s) => s.startsWith('wallet-pam ')).length, 1);
+    assert.ok(!calls.some((s) => s.startsWith('gh ')));
+    assert.ok(!/Traceback|Stack trace|Error:|failed/i.test(stderr));
   });
 
   test('a private PAM login requires a terminal and stops after one failed attempt', () => {

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Run as a non-root user on Ubuntu 24.04 with gh, Bun, dbus-next, libkf5wallet-bin,
+# Run as a non-root user on Ubuntu 24.04 with gh, Bun, @particle/dbus-next, libkf5wallet-bin,
 # libqca-qt5-2-plugins, libpam-kwallet5, socat, libsecret-tools, libnss-wrapper,
 # libpam0g-dev, expect and dbus-run-session. PREFIX may point to extracted packages.
 set -eu
@@ -79,8 +79,8 @@ MOCK
 # Reproduce a normal invocation with no pending PAM login first.
 printf '[Wallet]\nEnabled=false\n[org.freedesktop.secrets]\napiEnabled=false\n' > "$root/.config/kwalletrc"
 "${sandbox[@]}" CONFIG="$PWD/src/kwallet-config.js" INIT="$init" \
-    PYTHONPATH="${PYTHONPATH:-}" dbus-run-session -- /usr/bin/python3 \
-    experiments/issue-39-secret-service.py "$(command -v bun)" \
+    NODE_PATH="${NODE_PATH:-}" dbus-run-session -- bun \
+    experiments/issue-39-secret-service.mjs "$(command -v bun)" \
     --preload "$root/test.js" src/cli.js --verbose
 test "$(git config --file "$root/.gitconfig" user.email)" = fixture@example.test
 rm "$root/.gitconfig"
@@ -92,8 +92,8 @@ for pending in 1 lost-env ''; do
     if [[ -n $pending ]]; then session+=("$root/session"); fi
     if [[ $pending == lost-env ]]; then session+=(/usr/bin/env -u PAM_KWALLET5_LOGIN); fi
     "${sandbox[@]}" CONFIG="$PWD/src/kwallet-config.js" INIT="$init" PENDING="$pending" \
-        PYTHONPATH="${PYTHONPATH:-}" dbus-run-session -- "/usr/bin/python3" \
-        experiments/issue-39-secret-service.py "${session[@]}" "$(command -v bun)" \
+        NODE_PATH="${NODE_PATH:-}" dbus-run-session -- bun \
+        experiments/issue-39-secret-service.mjs "${session[@]}" "$(command -v bun)" \
         --preload "$root/test.js" src/cli.js --repair --verbose
     test "$(git config --file "$root/.gitconfig" user.email)" = fixture@example.test
     rm "$root/.gitconfig"
@@ -112,23 +112,34 @@ chmod +x "$root/daemon"
 # registration. A system KConfig setting in this fixture disables only that API.
 mkdir "$root/policy"
 printf '[org.freedesktop.secrets]\napiEnabled[$i]=false\n' > "$root/policy/kwalletrc"
-for mode in normal native slow; do
+for mode in interrupt normal native slow; do
     # Delay only the daemon that PAM launches, after the password prompt.
     if [[ $mode == slow ]]; then touch "$root/slow"; fi
     policy=()
     if [[ $mode == native ]]; then policy=(XDG_CONFIG_DIRS="$root/policy" NATIVE_ONLY=1); fi
     "${sandbox[@]}" CONFIG="$PWD/src/kwallet-config.js" INIT="$init" \
-        "${policy[@]}" MODULE="$module kwalletd=$root/daemon" NO_SUDO=1 PYTHONPATH="${PYTHONPATH:-}" \
-        expect <<'TCL'
-spawn dbus-run-session -- /usr/bin/python3 experiments/issue-39-secret-service.py bun --preload $env(HOME)/test.js src/cli.js --verbose
+        "${policy[@]}" MODULE="$module kwalletd=$root/daemon" NO_SUDO=1 NODE_PATH="${NODE_PATH:-}" MODE="$mode" \
+        dbus-run-session -- bun experiments/issue-39-secret-service.mjs /usr/bin/expect <<'TCL'
+spawn bun --preload $env(HOME)/test.js src/cli.js --verbose
 expect {
-    "Password: " { send "disposable-wallet-fixture\r" }
+    "Password: " {
+        if {$env(MODE) eq "interrupt"} {
+            send "\003"
+            expect {
+                -re {Traceback|Stack trace|Error:} { exit 1 }
+                eof { exit [expr {[lindex [wait] 3] != 130}] }
+                timeout { exit 1 }
+            }
+        }
+        send "disposable-wallet-fixture\r"
+    }
     timeout { exit 1 }
     eof { exit 1 }
 }
 expect eof
 exit [lindex [wait] 3]
 TCL
+    if [[ $mode == interrupt ]]; then test ! -f "$root/.gitconfig"; continue; fi
     test "$(git config --file "$root/.gitconfig" user.email)" = fixture@example.test
     rm "$root/.gitconfig"
 done
@@ -149,3 +160,31 @@ done
     kill -0 "$pid"
 '
 test "$(git config --file "$root/.gitconfig" user.email)" = fixture@example.test
+
+# No competing provider. A fresh PAM daemon must stay on the original bus
+# after the CLI exits. Run real gh for both setup and standalone verification.
+rm "$root/gh" "$root/slow" "$root/.gitconfig"
+printf 'http_unix_socket: %s/api.sock\n' "$root" > "$root/.config/gh/config.yml"
+"${sandbox[@]}" CONFIG="$PWD/src/kwallet-config.js" INIT="$init" MODULE="$module kwalletd=$root/daemon" \
+    NO_SUDO=1 dbus-run-session -- bash -eu <<'FIXTURE'
+bun experiments/issue-39-api.mjs &
+api=$!
+cleanup() {
+    kill "$api"
+    wait "$api" || true
+    dbus-send --session --print-reply --dest=org.kde.kwalletd5 /MainApplication org.qtproject.Qt.QCoreApplication.quit
+}
+trap cleanup EXIT
+expect <<'TCL'
+spawn bun --preload $env(HOME)/test.js src/cli.js --repair --verbose
+expect {
+    "Password: " { send "disposable-wallet-fixture\r" }
+    timeout { exit 1 }
+    eof { exit 1 }
+}
+expect eof
+exit [lindex [wait] 3]
+TCL
+test "$(git config --file "$HOME/.gitconfig" user.email)" = fixture@example.test
+bun -e 'import { execFileSync } from "node:child_process"; execFileSync("gh", ["auth", "status"], { stdio: "inherit", timeout: 5000 })'
+FIXTURE
