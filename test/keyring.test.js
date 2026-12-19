@@ -68,6 +68,7 @@ test('PAM escalates only with noninteractive sudo and gives recovery instruction
 
 const dbus = `#!/bin/sh
 echo "dbus-send $*" >> "$MOCK_CALLS"
+if [ "$WALLET" = early ] && [ "$DBUS_SESSION_BUS_ADDRESS" = private ]; then WALLET=pending; fi
 if [ "$WALLET" = conflict ] || [ "$WALLET" = disabled ] || [ "$WALLET" = stale ]; then
   if [ "$DBUS_SESSION_BUS_ADDRESS" = private ]; then
     WALLET=stopped
@@ -295,6 +296,16 @@ if (process.platform === 'linux' && process.versions.bun) {
     assert.equal(status, 0, stderr);
     assert.ok(calls.includes('pam_kwallet_init offscreen'));
     assert.ok(!calls.some((call) => call.includes('.Unlock') || call.startsWith('ksecretd')));
+  });
+
+  test('an early locked daemon does not consume the pending PAM login on the wrong bus', () => {
+    const { status, stderr, calls } = runWallet('early', [], { PAM_KWALLET5_LOGIN: '<home>/socket' });
+    assert.equal(status, 0, stderr);
+    const native = calls.findIndex((call) => call.includes('KWallet.isOpen'));
+    const bus = calls.indexOf('dbus-run-session');
+    const init = calls.indexOf('pam_kwallet_init offscreen');
+    assert.ok(native > 0 && native < bus && bus < init && init < calls.findIndex((call) => call.startsWith('gh ')));
+    assert.ok(!calls.some((call) => call.startsWith('su ') || call.includes('.Unlock')));
   });
 
   test('a lock between preflight and status triggers one repair and retry', () => {

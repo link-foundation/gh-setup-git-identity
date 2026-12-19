@@ -78,3 +78,20 @@ for pending in 1 ''; do
     test "$(git config --file "$root/.gitconfig" user.email)" = fixture@example.test
     rm "$root/.gitconfig"
 done
+
+# An early D-Bus activation can also leave a locked kwalletd5 blocking
+# the pending PAM instance from registering on the same bus.
+"${sandbox[@]}" CONFIG="$PWD/src/kwallet-config.js" INIT="$init" PENDING=1 \
+    QT_QPA_PLATFORM=offscreen dbus-run-session -- "$root/session" /bin/sh -ec '
+    env -u PAM_KWALLET5_LOGIN kwalletd5 &
+    pid=$!
+    trap "dbus-send --session --print-reply --dest=org.kde.kwalletd5 /MainApplication org.qtproject.Qt.QCoreApplication.quit" EXIT
+    for i in $(seq 1 30); do
+        dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.ListNames | grep -q org.freedesktop.secrets && break
+        sleep 0.1
+    done
+    dbus-send --session --print-reply --dest=org.kde.kwalletd5 /modules/kwalletd5 org.kde.KWallet.isOpen string:kdewallet | grep -q "boolean false"
+    bun --preload "$HOME/test.js" src/cli.js --repair --verbose
+    kill -0 "$pid"
+'
+test "$(git config --file "$root/.gitconfig" user.email)" = fixture@example.test

@@ -208,9 +208,14 @@ export async function prepareKeyring(config) {
   if (!wallet && !state.running && !privateBus) return;
   if (state.inconclusive && !privateBus) return { available: null };
   if (!readOnly) {
-    // Existing daemons can read apiEnabled only at startup. Avoid a second
-    // instance if the native wallet is open or its lock state is unknown.
-    if (!privateBus && (state.noBus || state.nativeLocked)) runOnPrivateBus();
+    // A daemon started before PAM can block the login instance from
+    // registering. Route the one-shot init to a fresh bus before using it,
+    // but only if the existing daemon confirms the native wallet is closed.
+    if (!privateBus) {
+      const blockedLogin = wallet && env.PAM_KWALLET5_LOGIN && state.status === 'locked' &&
+        nativeLock(state.owner, state.daemon);
+      if (state.noBus || state.nativeLocked || blockedLogin) runOnPrivateBus();
+    }
     const freshLogin = privateBus === 'pam';
     const canUseSu = () => wallet && process.stdin.isTTY && !config.withToken &&
       initScripts.some((file) => existsSync(file)) && suReady();

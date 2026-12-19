@@ -333,7 +333,7 @@ sudo -v && gh-setup-git-identity --configure-kwallet-pam
 gh-setup-git-identity
 ```
 
-The CLI finishes any pending `pam_kwallet_init`, starts a missing daemon with `QT_QPA_PLATFORM=offscreen` and checks the lock again after requesting an unlock. If another locked service owns the bus name and KWallet is stopped, the CLI tries the existing wallet on a private bus using `dbus-run-session`. The original service stays running. The private bus lasts for this invocation only.
+The CLI finishes any pending `pam_kwallet_init`, starts a missing daemon with `QT_QPA_PLATFORM=offscreen` and checks the lock again after requesting an unlock. If another locked service owns the bus name and KWallet is stopped, the CLI tries the existing wallet on a private bus using `dbus-run-session`. It also uses a private bus when a locked KWallet daemon would block a pending PAM login. The original service stays running. The private bus lasts for this invocation only.
 
 A matching login password lets PAM unlock the wallet. If no usable login material remains, the CLI can start one fresh PAM session using `su` as the current user. This requires a terminal, the KWallet PAM module configured for `su`, and an installed `pam_kwallet_init`. Only `su` asks for the Linux login password. The CLI never reads it. Without a terminal or with `--with-token`, the CLI skips `su`. If the wallet stays locked, start a password login with PAM enabled or unlock it on the desktop.
 
