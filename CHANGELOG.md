@@ -1,5 +1,11 @@
 # gh-setup-git-identity
 
+## 0.10.0
+
+### Minor Changes
+
+- 7910e54: Detect and unlock headless Linux KWallet before calling GitHub CLI. Configure password login integration, support --no-keyring-fix and keep verification and dry runs read-only.
+
 ## 0.9.0
 
 ### Minor Changes
