@@ -191,6 +191,7 @@ async function runVerify(scope, hostname, verbose, keyring) {
         githubError = 'Could not confirm GitHub CLI authentication.';
       }
     } catch (error) {
+      if (error.code === 'EINTR') throw error;
       githubError = error.message;
     }
   }
@@ -471,10 +472,14 @@ async function main() {
 
     process.exit(0);
   } catch (error) {
+    if (error.code === 'EINTR') {
+      console.error('Operation cancelled.');
+      process.exit(130);
+    }
     console.error('');
     console.error('Error:', error.message);
 
-    if (config.verbose) {
+    if (config.verbose && error.code !== 'LOGIN_FAILED') {
       console.error('Stack trace:');
       console.error(error.stack);
     }

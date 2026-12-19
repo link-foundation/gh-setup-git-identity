@@ -41,6 +41,16 @@ function createDefaultLogger(options = {}) {
   return log;
 }
 
+// gh documents exit 2 for cancellation. SIGINT can also arrive as 130
+// through a wrapper. Never interpret either as a request to start login.
+function interrupted(command, exitCode, signal) {
+  return signal === 'SIGINT' || exitCode === 130 || (command === 'gh' && exitCode === 2);
+}
+
+function cancellation() {
+  return Object.assign(new Error('Operation cancelled.'), { code: 'EINTR' });
+}
+
 /**
  * Execute a command and return the result
  *
@@ -76,8 +86,9 @@ function execCommand(command, args = [], options = {}) {
       stderr += data.toString();
     });
 
-    child.on('close', (exitCode) => {
+    child.on('close', (exitCode, signal) => {
       clearTimeout(timer);
+      if (interrupted(command, exitCode, signal)) return reject(cancellation());
       resolve({
         stdout: stdout.trim(),
         stderr: stderr.trim(),
@@ -106,7 +117,7 @@ function execCommand(command, args = [], options = {}) {
  * @returns {Promise<{exitCode: number}>}
  */
 function execInteractiveCommand(command, args = [], options = {}) {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const { input } = options;
     const child = spawn(command, args, {
       stdio: input ? ['pipe', 'inherit', 'inherit'] : 'inherit',
@@ -114,11 +125,15 @@ function execInteractiveCommand(command, args = [], options = {}) {
     });
 
     if (input && child.stdin) {
-      child.stdin.write(input);
-      child.stdin.end();
+      // gh can exit before reading the confirmation, e.g. on cancellation.
+      child.stdin.on('error', (error) => {
+        if (error.code !== 'EPIPE') reject(error);
+      });
+      child.stdin.end(input);
     }
 
-    child.on('close', (exitCode) => {
+    child.on('close', (exitCode, signal) => {
+      if (interrupted(command, exitCode, signal)) return reject(cancellation());
       resolve({
         exitCode: exitCode ?? 1
       });
@@ -461,6 +476,7 @@ async function lookupGitHubIdentity(options) {
     getGitHubUsername(options),
     getGitHubEmail(options)
   ]);
+  if (email.status === 'rejected' && email.reason.code === 'EINTR') throw email.reason;
   if (username.status === 'rejected') throw username.reason;
   const login = username.value;
   if (options.expectedLogin && login.toLowerCase() !== options.expectedLogin.toLowerCase()) {
@@ -563,6 +579,7 @@ async function rewriteConfigInPlace(path, update) {
     }
     return result;
   } catch (error) {
+    if (error.code === 'EINTR') throw error;
     return { stdout: '', stderr: error.message, exitCode: 1 };
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -842,14 +859,16 @@ export async function setupGitIdentity(options = {}) {
       throw error;
     }
 
-    log.debug(() => `GitHub email lookup failed on ${hostname}: ${error.message}`);
+    log.debug(() => `GitHub email lookup on ${hostname} requires the ${error.requiredScope} scope.`);
     log(() => 'The current GitHub credential cannot read your email addresses. Starting authentication...');
     const scopes = (authOptions.scopes ?? defaultAuthOptions.scopes).split(',').map((value) => value.trim()).filter(Boolean);
     if (!scopes.includes('user') && !scopes.includes('user:email')) {
       scopes.push(error.requiredScope);
     }
     const loginSuccess = await runGhAuthLogin({ ...authOptions, hostname, scopes: scopes.join(','), verbose, logger });
-    if (!loginSuccess) throw error;
+    if (!loginSuccess) {
+      throw Object.assign(new Error('GitHub login did not complete. Git identity was left unchanged.'), { code: 'LOGIN_FAILED' });
+    }
 
     log.debug(() => `Retrying GitHub username and primary email lookup on ${hostname}`);
     // Login can change the active account, so refetch both identity fields.
@@ -910,6 +929,7 @@ export async function setupGitIdentity(options = {}) {
         updatedFiles.push(file);
         log(() => `  Updated stale identity in ${file}`);
       } catch (error) {
+        if (error.code === 'EINTR') throw error;
         log(() => `  Could not update stale identity in ${file}: ${error.message}`);
       }
     }
@@ -971,6 +991,7 @@ export async function checkGitIdentity(options = {}) {
     githubError = emailError?.message ?? null;
     github = { username, email };
   } catch (error) {
+    if (error.code === 'EINTR') throw error;
     githubError = error.message;
   }
 
@@ -1124,6 +1145,7 @@ export async function resetConfiguration(options = {}) {
       summary.removed.push(`${key} (${file})`);
       log(() => `  ${would} ${label} from ${file}`);
     } catch (error) {
+      if (error.code === 'EINTR') throw error;
       summary.failures.push(error.message);
       log(() => `  ${error.message}`);
     }
