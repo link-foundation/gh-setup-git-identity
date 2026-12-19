@@ -104,6 +104,7 @@ done
 cat > "$root/daemon" <<EOF
 #!/bin/sh
 export LD_LIBRARY_PATH="$lib"
+if [ -f "$root/slow" ]; then sleep 3; fi
 exec "$prefix/usr/bin/kwalletd5" "\$@"
 EOF
 chmod +x "$root/daemon"
@@ -111,7 +112,9 @@ chmod +x "$root/daemon"
 # registration. A system KConfig setting in this fixture disables only that API.
 mkdir "$root/policy"
 printf '[org.freedesktop.secrets]\napiEnabled[$i]=false\n' > "$root/policy/kwalletrc"
-for mode in normal native; do
+for mode in normal native slow; do
+    # Delay only the daemon that PAM launches, after the password prompt.
+    if [[ $mode == slow ]]; then touch "$root/slow"; fi
     policy=()
     if [[ $mode == native ]]; then policy=(XDG_CONFIG_DIRS="$root/policy" NATIVE_ONLY=1); fi
     "${sandbox[@]}" CONFIG="$PWD/src/kwallet-config.js" INIT="$init" \

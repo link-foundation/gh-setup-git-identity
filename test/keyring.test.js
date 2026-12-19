@@ -210,6 +210,7 @@ exec "$@"
         writeFileSync(join(bin, daemon), `#!/bin/sh
 echo "${daemon} $QT_QPA_PLATFORM" >> "$MOCK_CALLS"
 if [ -n "$ONLY_DAEMON" ] && [ "$ONLY_DAEMON" != "${daemon}" ]; then exit 0; fi
+if [ "$SLOW_START" ]; then sleep 2; fi
 touch "$HOME/started"
 `, { mode: 0o755 });
       }
@@ -241,6 +242,15 @@ if (process.platform === 'linux' && process.versions.bun) {
     assert.ok(!stdout.includes('Started ksecretd') && stdout.includes('Started kwalletd5'));
     assert.deepEqual(calls.filter((s) => s.endsWith(' offscreen')), ['ksecretd offscreen', 'kwalletd6 offscreen', 'kwalletd5 offscreen']);
     assert.deepEqual(loginCalls(calls), []);
+  });
+
+  test('a slow daemon can register after the original 1.5 second window without a second password login', () => {
+    const { status, stderr, stdout, calls } = runWallet('conflict', ['--verbose'],
+      { MOCK_TTY: '1', ONLY_DAEMON: 'kwalletd5', SLOW_START: '1' });
+    assert.equal(status, 0, stdout + stderr);
+    assert.ok(stdout.includes('Started kwalletd5') && stdout.includes('after '));
+    assert.ok(!calls.some((s) => /^(su |wallet-pam )/.test(s)));
+    assert.equal(calls.filter((s) => s.startsWith('gh auth status')).length, 1);
   });
 
   test('a locked Secret Service without a KDE owner uses the saved KWallet on a private bus', () => {

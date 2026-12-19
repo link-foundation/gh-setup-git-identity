@@ -85,6 +85,8 @@ function reportWallet(state) {
   if (state.daemon && !state.owner) {
     const lock = state.nativeLocked === undefined ? 'state unknown' : state.nativeLocked ? 'locked' : 'open';
     console.log(`${state.daemon} owner ${state.nativeOwner ?? 'unknown'}, kdewallet ${lock}. No org.freedesktop.secrets registration.`);
+  } else if (state.running === false && !state.owner) {
+    console.log('Neither a KWallet daemon nor org.freedesktop.secrets is registered on this bus.');
   }
 }
 
@@ -121,13 +123,16 @@ function runOnPrivateBus(mode = 'wallet') {
 async function startDaemon(state, verbose) {
   for (const name of ['ksecretd', 'kwalletd6', 'kwalletd5']) {
     const child = spawn(name, [], { stdio: 'ignore', detached: true });
-    const started = await new Promise((resolve) => {
-      child.once('error', () => resolve(false));
-      child.once('spawn', () => resolve(true));
+    const failure = await new Promise((resolve) => {
+      child.once('error', (error) => resolve(error.code || 'unknown error'));
+      child.once('spawn', () => resolve());
     });
-    if (!started) continue;
+    if (failure) {
+      if (verbose) console.log(`Cannot start ${name} (${failure}).`);
+      continue;
+    }
     child.unref();
-    state = await waitForService(child);
+    state = await waitForService(name, verbose, child);
     if (state.owner && !state.otherProvider) {
       console.log(`Started ${name} with QT_QPA_PLATFORM=offscreen`);
       return state;
@@ -136,19 +141,32 @@ async function startDaemon(state, verbose) {
       const outcome = child.signalCode || (child.exitCode === null ? 'still running' : `exit ${child.exitCode}`);
       console.log(`${name} did not register the Secret Service (${outcome}).`);
     }
+    if (state.running === false && !state.owner && process.env.GH_SETUP_GIT_IDENTITY_TEMPORARY_BUS && child.exitCode === null && !child.signalCode) {
+      // Only our own unregistered child. No bus owner exists to quit at exit.
+      child.kill();
+    }
     if (state.owner || state.nativeLocked !== undefined || state.running === undefined) return state;
   }
   console.warn('No KWallet daemon registered the Secret Service. Check that ksecretd, kwalletd6 or kwalletd5 is installed with Secret Service support.');
   return state;
 }
 
-async function waitForService(child) {
+async function waitForService(source, verbose, child) {
+  // Cold startup can exceed the old 10 x 150 ms poll loop. Space out probes
+  // while a daemon is starting, including the one spawned indirectly by PAM.
+  const start = performance.now();
   let state;
-  for (let i = 0; i < 10; i++) {
-    await delay(150);
+  for (const ms of [100, 150, 250, 400, 600, 900, 1200, 1500, 2000]) {
+    await delay(ms);
+    const previous = state;
     state = inspectWallet();
-    if (state.owner || state.running === undefined || child?.exitCode != null || child?.signalCode) break;
+    if (state.status === 'locked' || state.status === 'unlocked' || state.otherProvider ||
+        state.running === undefined || child?.exitCode != null || child?.signalCode) break;
+    // Native registration may briefly precede the Secret Service.
+    if (state.nativeLocked !== undefined && state.nativeOwner === previous?.nativeOwner) break;
+    if (performance.now() - start >= 7000) break;
   }
+  if (verbose) console.log(`${source} after ${Math.round(performance.now() - start)} ms: ${state.status}.`);
   return state;
 }
 
@@ -227,12 +245,12 @@ export async function unlock(state, freshLogin = false, verbose = false) {
   const login = !freshLogin && init && pendingLogin();
   if (freshLogin) {
     if (!init || !initWithPam(init, freshLogin)) return state;
-    state = await waitForService();
+    state = await waitForService('KWallet PAM session', verbose);
   } else if (login) {
     console.log('Completing KWallet PAM initialization for this session...');
     const result = spawnSync(init, [], { env: login, stdio: 'ignore', timeout: 3000, killSignal: 'SIGKILL' });
     if (verbose && result.status !== 0) console.log(`KWallet PAM initialization failed (${result.error?.code ?? result.signal ?? result.status}).`);
-    state = result.status === 0 ? await waitForService() : inspectWallet();
+    state = result.status === 0 ? await waitForService('Pending KWallet login', verbose) : inspectWallet();
   }
   if (!freshLogin && state.running === false && !state.owner) {
     state = await startDaemon(state, verbose);
