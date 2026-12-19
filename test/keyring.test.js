@@ -68,11 +68,18 @@ test('PAM escalates only with noninteractive sudo and gives recovery instruction
 
 const dbus = `#!/bin/sh
 echo "dbus-send $*" >> "$MOCK_CALLS"
-if [ "$WALLET" = conflict ]; then
+if [ "$WALLET" = conflict ] || [ "$WALLET" = disabled ] || [ "$WALLET" = stale ]; then
   if [ "$DBUS_SESSION_BUS_ADDRESS" = private ]; then
     WALLET=stopped
   elif [ "$DBUS_SESSION_BUS_ADDRESS" = pam ]; then
     WALLET=pending
+  elif [ "$WALLET" = stale ]; then
+    echo 'Failed to open connection to "session" message bus' >&2
+    exit 1
+  elif [ "$WALLET" = disabled ]; then
+    case "$*" in
+      *ListNames*) echo 'string "org.kde.kwalletd6"'; exit 0 ;;
+    esac
   else
     case "$*" in
       *ListNames*) echo 'string "org.freedesktop.secrets"'; exit 0 ;;
@@ -201,6 +208,17 @@ if (process.platform === 'linux' && process.versions.bun) {
     assert.ok(calls.some((call) => call.startsWith('gh auth status')));
     assert.deepEqual(loginCalls(calls), []);
     assert.ok(stderr.includes('left intact'));
+  });
+
+  test('recover from a stale bus address or a daemon started with its Secret Service API disabled', () => {
+    for (const wallet of ['stale', 'disabled']) {
+      const { calls, status, inspected, stderr } = runWallet(wallet);
+      assert.equal(status, 0, stderr);
+      const isolated = calls.indexOf('dbus-run-session');
+      assert.ok(isolated > 0 && calls.indexOf('ksecretd offscreen') > isolated);
+      assert.ok(inspected[4].includes('apiEnabled=true'));
+      assert.deepEqual(loginCalls(calls), []);
+    }
   });
 
   test('a locked wallet falls back once to same-user PAM on a terminal', () => {
