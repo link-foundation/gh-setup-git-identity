@@ -1,5 +1,5 @@
 #!/bin/bash
-# Run as a non-root user on Ubuntu 24.04 with Bun, dbus-next, libkf5wallet-bin,
+# Run as a non-root user on Ubuntu 24.04 with gh, Bun, dbus-next, libkf5wallet-bin,
 # libqca-qt5-2-plugins, libpam-kwallet5, socat, libsecret-tools, libnss-wrapper,
 # libpam0g-dev and dbus-run-session. PREFIX may point to extracted packages.
 set -eu
@@ -22,8 +22,8 @@ session required pam_permit.so
 -session optional $module auto_start force_run kwalletd=$prefix/usr/bin/kwalletd5
 RULES
 printf '[org.freedesktop.secrets]\napiEnabled=true\n' > "$root/.config/kwalletrc"
-printf 'github.com:\n  user: fixture\n' > "$root/.config/gh/hosts.yml"
-sandbox=(env -i HOME="$root" PATH="$root:$prefix/usr/bin:$PATH" LD_PRELOAD="$lib/libnss_wrapper.so"
+printf 'github.com:\n  user: fixture\n  users:\n    fixture:\n' > "$root/.config/gh/hosts.yml"
+sandbox=(env -i HOME="$root" REAL_GH="$(command -v gh)" PATH="$root:$prefix/usr/bin:$PATH" LD_PRELOAD="$lib/libnss_wrapper.so"
     NSS_WRAPPER_PASSWD="$root/passwd" NSS_WRAPPER_GROUP="$root/group"
     XDG_RUNTIME_DIR="$root" LD_LIBRARY_PATH="$lib" QCA_PLUGIN_PATH="$lib/qca-qt5" QT_PLUGIN_PATH="$lib/qt5/plugins")
 "${sandbox[@]}" QT_QPA_PLATFORM=offscreen dbus-run-session -- "$root/session" /bin/sh -ec '
@@ -33,14 +33,15 @@ sandbox=(env -i HOME="$root" PATH="$root:$prefix/usr/bin:$PATH" LD_PRELOAD="$lib
         dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.ListNames | grep -q org.freedesktop.secrets && break
         sleep 0.1
     done
-    printf fixture-value | secret-tool store --label=Test fixture wallet-test
-    test "$(secret-tool lookup fixture wallet-test)" = fixture-value
+    printf fixture-value | secret-tool store --label=Test service gh:github.com username fixture
+    test "$(secret-tool lookup service gh:github.com username fixture)" = fixture-value
 ' sh "$init"
 test -s "$root/.local/share/kwalletd/kdewallet.kwl"
 cat > "$root/gh" <<'MOCK'
 #!/bin/sh
 set -e
-test "$(secret-tool lookup fixture wallet-test)" = fixture-value
+# Use the installed gh for the credential lookup. Only simulate network results.
+test "$("$REAL_GH" auth token --hostname github.com --user fixture)" = fixture-value
 case "$*" in
     "auth status "*|"auth setup-git "*) ;;
     "api user "*) echo fixture ;;
