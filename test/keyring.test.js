@@ -77,6 +77,22 @@ test('PAM escalates only with noninteractive sudo and gives recovery instruction
 
 const dbus = `#!/bin/sh
 echo "dbus-send $*" >> "$MOCK_CALLS"
+if [ "$WALLET" = gnome ]; then
+  case "$*" in
+    *ListNames*) echo 'string "org.freedesktop.secrets" string "org.gnome.keyring"' ;;
+    *GetNameOwner*)
+      if [ "$NEW_OWNER" ] && [ -f "$HOME/open" ]; then echo 'string ":1.78"'
+      else echo 'string ":1.77"'; fi ;;
+    *Properties.Get*Collections*)
+      if [ "$LOGIN_COLLECTION" ]; then echo 'object path "/org/freedesktop/secrets/collection/login"'; fi ;;
+    *ReadAlias*) echo 'object path "/org/freedesktop/secrets/collection/Default_5fkeyring"' ;;
+    *Properties.Get*Locked*)
+      if [ -e "$HOME/open" ]; then echo 'variant boolean false'; else echo 'variant boolean true'; fi ;;
+    *Unlock*) [ "$REFUSE" ] || touch "$HOME/open" ;;
+    *) exit 1 ;;
+  esac
+  exit 0
+fi
 if { [ "$WALLET" = early ] || [ "$WALLET" = foreign ]; } && [ "$DBUS_SESSION_BUS_ADDRESS" = private ]; then WALLET=pending; fi
 if [ "$WALLET" = native-only ] && [ "$DBUS_SESSION_BUS_ADDRESS" != private ] && [ "$DBUS_SESSION_BUS_ADDRESS" != pam ]; then WALLET=conflict; fi
 if [ "$WALLET" = conflict ] || [ "$WALLET" = disabled ] || [ "$WALLET" = stale ]; then
@@ -196,6 +212,11 @@ if [ "$1" = api ]; then echo fixture; fi
 `, { mode: 0o755 });
       }
       writeFileSync(join(bin, 'dbus-send'), dbus, { mode: 0o755 });
+      writeFileSync(join(bin, 'busctl'), `#!/bin/sh
+echo "busctl $*" >> "$MOCK_CALLS"
+if [ "$NO_MATCH" ] || [ "$SLOT" != "\${13}" ]; then echo 'ao 0'
+else echo "ao 1 \\"$5/1\\""; fi
+`, { mode: 0o755 });
       writeFileSync(join(bin, 'dbus-run-session'), `#!/bin/sh
 echo "dbus-run-session" >> "$MOCK_CALLS"
 test "$1" = -- || exit 1
@@ -234,6 +255,40 @@ touch "$HOME/open"
 }
 
 if (process.platform === 'linux' && process.versions.bun) {
+  test('unlock the matching GNOME collection on the original bus, preferring login over default like gh', () => {
+    const yaml = 'github.com:\n  user: me\n  users:\n    me:\n';
+    for (const [args, env, collection] of [
+      [[], { SLOT: 'me' }, 'Default_5fkeyring'],
+      [['--repair'], { LOGIN_COLLECTION: '1' }, 'login']
+    ]) {
+      const { calls, stdout, stderr, status, inspected } = runWallet('gnome', args, env, { '.config/gh/hosts.yml': yaml });
+      assert.equal(status, 0, stdout + stderr);
+      const lookup = calls.findIndex((s) => s.startsWith('busctl ') && s.includes('service gh:github.com username me'));
+      const unlock = calls.findIndex((s) => s.includes('.Unlock array:objpath:/org/freedesktop/secrets/collection/' + collection));
+      const check = calls.findLastIndex((s) => s.includes('string:Locked'));
+      assert.ok(lookup > 0 && lookup < unlock && unlock < check && check < calls.findIndex((s) => s.startsWith('gh ')), calls.join('\n'));
+      if (env.LOGIN_COLLECTION) {
+        assert.ok(!calls.some((s) => s.includes('ReadAlias')));
+        assert.ok(calls.some((s) => s.endsWith('service gh:github.com username ')));
+      }
+      assert.ok(!calls.some((s) => /dbus-run-session|kwallet-query|auth login|^su |wallet-pam/.test(s)));
+      assert.deepEqual(inspected.slice(2, 6), ['# keep', null, null, '@include common-auth\n']);
+    }
+  });
+
+  test('GNOME recovery respects opt-outs, identity, terminal restrictions and owner changes', () => {
+    for (const [args, env, unlock] of [
+      [['--verify']], [['--dry-run']], [['--no-keyring-fix']], [[], { GH_SETUP_GIT_IDENTITY_NO_KEYRING_FIX: 'true' }],
+      [[], { NO_MATCH: '1', XDG_DATA_HOME: '<home>/empty' }], [[], { NEW_OWNER: '1' }, true],
+      [[], { REFUSE: '1' }, true], [['--with-token'], { REFUSE: '1', MOCK_TTY: '1' }, true]
+    ]) {
+      const { calls, status } = runWallet('gnome', args, env);
+      assert.equal(status, 1);
+      assert.equal(calls.some((s) => s.includes('.Unlock')), !!unlock);
+      assert.ok(!calls.some((s) => /^(gh |dbus-run-session|kwallet-query|wallet-pam)|Prompt.Prompt|GetConnectionUnixProcessID/.test(s)));
+    }
+  });
+
   test('a successful process exit without Secret Service registration tries the next daemon', () => {
     const { status, stderr, stdout, calls, inspected } = runWallet('conflict', ['--verbose'],
       { ONLY_DAEMON: 'kwalletd5' }, { '.config/kwalletrc': '[Wallet]\nEnabled=false\n' });

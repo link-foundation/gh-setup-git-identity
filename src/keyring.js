@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, readFileSync, readlinkSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -72,17 +72,72 @@ export function inspectWallet() {
   const daemon = owner && (nativeOwner === owner ? native :
     daemons.find((name) => name !== native && getOwner(name) === owner));
   const otherProvider = owner && !daemon;
-  const alias = owner && call(owner, root, service + '.ReadAlias', 'string:default');
-  const collection = alias?.match(/object path "(\/org\/freedesktop\/secrets\/[\w/]+)"/)?.[1];
+  // Match go-keyring's GetLoginCollection. A separate login collection can
+  // be locked even when the default alias is unlocked (and vice versa).
+  const collections = owner && call(owner, root, bus + '.Properties.Get', 'string:' + service, 'string:Collections');
+  const login = root + '/collection/login';
+  const collection = collections?.includes(`object path "${login}"`) ? login :
+    owner && call(owner, root, service + '.ReadAlias', 'string:default')
+      .match(/object path "(\/org\/freedesktop\/secrets\/[\w/]+)"/)?.[1];
   const locked = collection && call(owner, collection, bus + '.Properties.Get',
     'string:org.freedesktop.Secret.Collection', 'string:Locked');
   const value = locked?.match(/boolean (true|false)/)?.[1];
-  const status = value ? (value === 'true' ? 'locked' : 'unlocked') : 'Secret Service unresponsive or missing default collection';
-  if (otherProvider && native && status !== 'unlocked') {
+  const status = value ? (value === 'true' ? 'locked' : 'unlocked') : 'Secret Service unresponsive or missing login collection';
+  const gnome = otherProvider && names.includes('"org.gnome.keyring"') && getOwner('org.gnome.keyring') === owner;
+  if (otherProvider && native) {
     const nativeLocked = nativeLock(nativeOwner, native);
-    return { running, status, owner, collection, otherProvider, daemon: native, nativeOwner, nativeLocked };
+    return { running, status, owner, collection, otherProvider, gnome, daemon: native, nativeOwner, nativeLocked };
   }
-  return { running, status, owner, collection, otherProvider, daemon };
+  return { running, status, owner, collection, otherProvider, gnome, daemon };
+}
+
+// Search by exact attributes, including gh's host-wide active slot. Even a
+// locked GNOME collection can report a match without disclosing its secret.
+function hasGitHubLogin({ owner, collection }, hostname, account) {
+  if (!collection || (hostname + account).includes('\0')) return;
+  const host = hostname.toLowerCase();
+  const slots = [[`gh:${host}`, account]];
+  if (account) slots.push([`gh:_refreshable:${host}`, account], [`gh:${host}`, '']);
+  for (const [serviceName, user] of slots) {
+    // dbus-send cannot encode an empty username in a dictionary.
+    const reply = spawnSync('busctl', ['--user', '--timeout=1s', 'call', owner, collection,
+      'org.freedesktop.Secret.Collection', 'SearchItems', 'a{ss}', '2', 'service', serviceName, 'username', user
+    ], { encoding: 'utf8', timeout: 1500, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'ignore'] });
+    if (reply.status !== 0 || !/^ao \d+\b/.test(reply.stdout)) return;
+    if (reply.stdout.includes(`"${collection}/`)) return true;
+  }
+  return false;
+}
+
+function isGnomeDaemon(owner) {
+  const pid = call(bus, '/org/freedesktop/DBus', bus + '.GetConnectionUnixProcessID', 'string:' + owner)
+    .match(/uint32 (\d+)/)?.[1];
+  try {
+    return pid && readlinkSync(`/proc/${pid}/exe`) === '/usr/bin/gnome-keyring-daemon';
+  } catch {
+    return false;
+  }
+}
+
+function unlockGnome(state, config) {
+  const { owner, collection } = state;
+  const sameCollection = () => state.owner === owner && state.collection === collection;
+  // First allow the service to complete an unattended unlock. Never
+  // start a graphical prompt or create a missing login collection.
+  call(owner, root, service + '.Unlock', 'array:objpath:' + collection);
+  state = inspectWallet();
+  if (sameCollection() && state.status === 'locked' && process.stdin.isTTY && !config.withToken &&
+      process.getuid() && isGnomeDaemon(owner)) {
+    terminalLogin(process.execPath, [
+      fileURLToPath(new URL('./gnome-keyring.mjs', import.meta.url)), owner, collection
+    ], process.env);
+    state = inspectWallet();
+  }
+  if (sameCollection() && state.status === 'unlocked') {
+    console.log('Unlocked GNOME Keyring on the current session bus.');
+    return { available: true, repaired: true };
+  }
+  return { available: false, error: 'Could not unlock the selected GNOME Keyring. Check the keyring password, libsecret and systemd-ask-password. Saved GitHub credentials were left intact.' };
 }
 
 function reportWallet(state) {
@@ -326,8 +381,19 @@ export async function prepareKeyring(config) {
     console.log(`Session bus address ${env.DBUS_SESSION_BUS_ADDRESS ? 'set' : 'missing'}, KWallet running: ${state.running ?? 'unknown'}`);
   }
   if (verbose || (readOnly && state.nativeLocked !== undefined)) reportWallet(state);
-  if (state.status === 'unlocked' && !(privateBus && state.otherProvider)) return { available: true, privateBus };
+  const gnomeLogin = state.gnome && !privateBus ? hasGitHubLogin(state, hostname, account) : undefined;
+  if (state.status === 'unlocked' && !(privateBus && state.otherProvider) && gnomeLogin !== false) {
+    return { available: true, privateBus };
+  }
   if (state.otherProvider) {
+    if (gnomeLogin && state.status === 'locked') {
+      console.log('The selected GitHub login is in the locked GNOME Keyring on this session bus.');
+      if (!readOnly) return unlockGnome(state, config);
+    }
+    if (gnomeLogin === false) {
+      console.log('No matching GitHub login found in the GNOME collection used by gh.');
+      if (!wallet || readOnly) return { available: false, error: 'No matching login in the active keyring. Saved credentials were left intact.' };
+    }
     // Don't unlock or replace the competing service. KWallet may already
     // be open alongside it, or a pending PAM login may still be usable.
     if (!readOnly && wallet && !privateBus) {
