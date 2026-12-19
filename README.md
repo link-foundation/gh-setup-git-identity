@@ -319,16 +319,25 @@ gh-setup-git-identity --no-auto-login
 ```
 
 Use `--dry-run` to preview identity changes with an existing login. It skips login and Git configuration writes.
+
 ### Headless Linux and KWallet
 
 On SSH and TTY sessions without X11 or Wayland, the CLI checks the selected host in `gh/hosts.yml` before invoking `gh`. An active inline token or a matching environment token bypasses the check. For a keyring login it uses `dbus-send` to check the session bus, Secret Service owner and default collection lock. Run `gh-setup-git-identity --verify --verbose` for diagnostics. Verification and dry runs leave KWallet and PAM unchanged.
 
-When KWallet is locked or unavailable, setup and `--repair` automatically enable the Secret Service API in `~/.config/kwalletrc`. They add a headless-only Qt and PAM initialization block to `~/.profile` and `~/.bashrc`. The CLI configures the installed KWallet PAM module for password logins in the existing `/etc/pam.d/sshd`, `login` and `su` stacks. This affects all users of those services. It tries direct writes and then noninteractive `sudo -n`. If permission is denied, run `sudo gh-setup-git-identity --configure-kwallet-pam` to apply only the system changes. Run identity setup as your usual user.
+When KWallet is locked or unavailable, setup and `--repair` automatically enable the Secret Service API in `~/.config/kwalletrc`. They add a headless-only Qt and PAM initialization block to `~/.profile` and `~/.bashrc`. The CLI configures the installed KWallet PAM module for password logins in the existing `/etc/pam.d/sshd`, `login` and `su` stacks. This affects all users of those services. It tries direct writes and then noninteractive `sudo -n`.
 
-The CLI completes a pending `pam_kwallet_init`, starts a missing daemon with `QT_QPA_PLATFORM=offscreen`, and requests a noninteractive unlock over D-Bus. It checks the resulting lock state before using saved credentials. A password login with a matching wallet password can unlock the wallet through PAM. If the current session has no PAM unlock material (for example, SSH using only a key) and KWallet requires a password, start a new password login after PAM setup or unlock the wallet on the desktop. The tool cannot recover a previous login password.
+If permission is denied, run the following in the same terminal. This uses sudo's credential cache for the system edits and works with a user-local Bun install even when `sudo gh-setup-git-identity` reports `command not found`.
 
-Use `--no-keyring-fix` to skip automatic changes and unlocking independently of `--no-auto-login`. A detected lock stops setup without starting GitHub login. If a probe is inconclusive or the service stops responding later, a 15-second deadline on `gh auth status` prevents an indefinite wait.
+```bash
+sudo -v && gh-setup-git-identity --configure-kwallet-pam
+gh-setup-git-identity
+```
 
+The CLI finishes any pending `pam_kwallet_init`, starts a missing daemon with `QT_QPA_PLATFORM=offscreen` and checks the lock again after requesting an unlock. If another locked service owns the bus name and KWallet is stopped, the CLI tries the existing wallet on a private bus using `dbus-run-session`. The original service stays running. The private bus lasts for this invocation only.
+
+A matching login password lets PAM unlock the wallet. If no usable login material remains, the CLI can start one fresh PAM session using `su` as the current user. This requires a terminal, the KWallet PAM module configured for `su`, and an installed `pam_kwallet_init`. Only `su` asks for the Linux login password. The CLI never reads it. Without a terminal or with `--with-token`, the CLI skips `su`. If the wallet stays locked, start a password login with PAM enabled or unlock it on the desktop.
+
+Use `--no-keyring-fix` to skip automatic changes and unlocking independently of `--no-auto-login`. A persistent lock stops setup without starting GitHub login. If a probe is inconclusive or the service stops responding later, a 15-second deadline on `gh auth status` prevents an indefinite wait.
 
 ## Library Usage
 
