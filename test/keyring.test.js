@@ -1,5 +1,5 @@
 import { test, assert } from 'test-anywhere';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -655,6 +655,31 @@ if (process.platform === 'linux' && process.versions.bun) {
       assert.ok(!shared.stdout.includes('Completing KWallet PAM initialization'));
     } finally {
       server.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a leftover PAM socket does not divert a locked wallet to a private bus', async () => {
+    if (!existsSync('/proc/net/unix')) return;
+    const dir = mkdtempSync(join(tmpdir(), 'wallet-stale-'));
+    const server = createServer();
+    try {
+      const path = join(dir, 'old.socket');
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(path, resolve);
+      });
+      // Leave the socket file behind after the server stops listening.
+      renameSync(path, join(dir, 'kwallet5.socket'));
+      await new Promise(resolve => server.close(resolve));
+      for (const login of ['', join(dir, 'kwallet5.socket')]) {
+        const result = runWallet('early', [], { XDG_RUNTIME_DIR: dir, PAM_KWALLET5_LOGIN: login });
+        assert.equal(result.status, 0, result.stdout + result.stderr);
+        assert.ok(!result.calls.includes('dbus-run-session'));
+        assert.ok(!result.stdout.includes('Completing KWallet PAM initialization'));
+      }
+    } finally {
+      if (server.listening) server.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });

@@ -242,20 +242,36 @@ async function waitForService(source, verbose, child) {
   return state;
 }
 
+// A completed PAM login can leave its socket file behind. Connecting to
+// test it would consume the daemon's one-shot login, so check the kernel's
+// listening stream sockets when procfs is available.
+function hasLoginListener(path) {
+  try {
+    const sockets = readFileSync('/proc/net/unix', 'utf8');
+    // Columns: Num RefCount Protocol Flags (SO_ACCEPTCON) Type State Inode Path
+    const listener = /^\S+\s+\S+\s+\S+\s+00010000\s+0001\s+01\s+\d+\s+(.+)$/;
+    return sockets.split('\n').some(line => line.match(listener)?.[1] === path);
+  } catch {
+    // Retain the ownership and permissions checks on restricted systems.
+    return true;
+  }
+}
+
 // Some shells drop PAM_KWALLET5_LOGIN while the login daemon is still
 // waiting. Only discover sockets in the user's private runtime directory.
 // pam_kwallet_init forwards its environment, so limit what we send there.
 function pendingLogin() {
   const env = process.env;
-  if (env.PAM_KWALLET5_LOGIN) return env;
   const uid = process.getuid();
   const runtime = env.XDG_RUNTIME_DIR || `/run/user/${uid}`;
   const path = join(runtime, 'kwallet5.socket');
+  // Keep support for custom PAM socket paths.
+  if (env.PAM_KWALLET5_LOGIN && env.PAM_KWALLET5_LOGIN !== path) return env;
   try {
     const dir = lstatSync(runtime);
     if (!dir.isDirectory() || dir.uid !== uid || (dir.mode & 0o077)) return;
     const socket = lstatSync(path);
-    if (!socket.isSocket() || socket.uid !== uid) return;
+    if (!socket.isSocket() || socket.uid !== uid || !hasLoginListener(path)) return;
   } catch {
     return;
   }
