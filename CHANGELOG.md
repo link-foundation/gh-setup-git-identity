@@ -1,5 +1,11 @@
 # gh-setup-git-identity
 
+## 0.10.3
+
+### Patch Changes
+
+- 5833ea7: Recover saved GitHub logins from an open headless KWallet when the Secret Service is unavailable. Allow slow daemon and PAM startup and report the native wallet state with `--verbose`.
+
 ## 0.10.2
 
 ### Patch Changes
