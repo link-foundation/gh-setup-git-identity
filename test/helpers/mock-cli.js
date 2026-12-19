@@ -19,6 +19,7 @@ printf '%s %s\\n' "$name" "$*" >> "$MOCK_CALLS"
 case "$name:$1:$2" in
   git:config:*) exit 0 ;;
   gh:auth:status)
+    if [ "$MOCK_SCENARIO" = interrupt-status ]; then kill -INT $$; fi
     case " $* " in *' --json '*)
       if [ -n "$MOCK_ACCOUNTS_JSON" ]; then printf '%s\\n' "$MOCK_ACCOUNTS_JSON"; exit 0; fi
       echo 'unknown flag: --json' >&2
@@ -37,6 +38,7 @@ case "$name:$1:$2" in
     exit 0 ;;
   gh:auth:login)
     test "$MOCK_SCENARIO" != cancel || exit 1
+    test "$MOCK_SCENARIO" != interrupt-login || exit 2
     case " $* " in
       *' --with-token '*)
         case " $* " in *' -s '*|*' --web '*) exit 2 ;; esac
@@ -53,8 +55,11 @@ case "$name:$1:$2" in
         { echo "failed to set up git credential helper: failed to run git: error: could not write config file: \${MOCK_GIT_BUSY_MESSAGE:-Device or resource busy}" >&2; exit 1; }
     fi ;;
   gh:api:user)
-    if [ -e "$MOCK_LOGIN" ]; then echo new-account; else echo old-account; fi ;;
+    if [ "$4" = '{login, id, email}' ]; then
+      printf '%s\\n' "$MOCK_PROFILE"
+    elif [ -e "$MOCK_LOGIN" ]; then echo new-account; else echo "\${MOCK_USERNAME:-old-account}"; fi ;;
   gh:api:user/emails)
+    test "$MOCK_SCENARIO" != interrupt-email || exit 130
     if [ "$MOCK_SCENARIO" = healthy ]; then
       echo old@example.test
     elif [ -e "$MOCK_LOGIN" ] && [ "$MOCK_SCENARIO" != persistent ] && [ "$MOCK_SCENARIO" != signed-out ]; then

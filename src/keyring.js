@@ -242,20 +242,36 @@ async function waitForService(source, verbose, child) {
   return state;
 }
 
+// A completed PAM login can leave its socket file behind. Connecting to
+// test it would consume the daemon's one-shot login, so check the kernel's
+// listening stream sockets when procfs is available.
+function hasLoginListener(path) {
+  try {
+    const sockets = readFileSync('/proc/net/unix', 'utf8');
+    // Columns: Num RefCount Protocol Flags (SO_ACCEPTCON) Type State Inode Path
+    const listener = /^\S+\s+\S+\s+\S+\s+00010000\s+0001\s+01\s+\d+\s+(.+)$/;
+    return sockets.split('\n').some(line => line.match(listener)?.[1] === path);
+  } catch {
+    // Retain the ownership and permissions checks on restricted systems.
+    return true;
+  }
+}
+
 // Some shells drop PAM_KWALLET5_LOGIN while the login daemon is still
 // waiting. Only discover sockets in the user's private runtime directory.
 // pam_kwallet_init forwards its environment, so limit what we send there.
 function pendingLogin() {
   const env = process.env;
-  if (env.PAM_KWALLET5_LOGIN) return env;
   const uid = process.getuid();
   const runtime = env.XDG_RUNTIME_DIR || `/run/user/${uid}`;
   const path = join(runtime, 'kwallet5.socket');
+  // Keep support for custom PAM socket paths.
+  if (env.PAM_KWALLET5_LOGIN && env.PAM_KWALLET5_LOGIN !== path) return env;
   try {
     const dir = lstatSync(runtime);
     if (!dir.isDirectory() || dir.uid !== uid || (dir.mode & 0o077)) return;
     const socket = lstatSync(path);
-    if (!socket.isSocket() || socket.uid !== uid) return;
+    if (!socket.isSocket() || socket.uid !== uid || !hasLoginListener(path)) return;
   } catch {
     return;
   }
@@ -399,12 +415,12 @@ export async function prepareKeyring(config) {
   const checkLogin = state.gnome && !privateBus && (state.status === 'locked' || (wallet && !readOnly));
   const gnomeLogin = checkLogin ? hasGitHubLogin(state, hostname, account) : undefined;
   if (state.status === 'unlocked' && !(privateBus && state.otherProvider) && gnomeLogin !== false) {
-    return { available: true, privateBus };
+    return { available: true, privateBus, expectedLogin: account };
   }
   if (state.otherProvider) {
     if (gnomeLogin && state.status === 'locked') {
       console.log('The selected GitHub login is in the locked GNOME Keyring on this session bus.');
-      if (!readOnly) return unlockGnome(state, config);
+      if (!readOnly) return { ...unlockGnome(state, config), expectedLogin: account };
     }
     if (gnomeLogin === false) {
       console.log('No matching GitHub login found in the GNOME collection used by gh.');
@@ -421,8 +437,12 @@ export async function prepareKeyring(config) {
     }
     return { available: false, error: `Secret Service: ${state.status}. Unlock your active keyring and retry. KWallet was left unchanged.` };
   }
-  if (!wallet && !state.running && !privateBus) return;
-  if (state.inconclusive && !privateBus) return { available: null };
+  if (!wallet && !state.running && !privateBus) {
+    // gh may activate a provider itself. Keep a configured account protected
+    // even when we have no KWallet to repair.
+    return account ? { available: null, expectedLogin: account } : undefined;
+  }
+  if (state.inconclusive && !privateBus) return { available: null, expectedLogin: account };
   if (!readOnly) {
     // A daemon started before PAM can block the login instance from
     // registering. Route the one-shot init to a fresh bus before using it,
@@ -478,8 +498,8 @@ export async function prepareKeyring(config) {
     }
     console.log(`KWallet after automatic setup: ${state.status}.`);
   }
-  if (state.status === 'unlocked' && !state.otherProvider) return { available: true, repaired: true, privateBus };
-  if (state.inconclusive && !privateBus) return { available: null };
+  if (state.status === 'unlocked' && !state.otherProvider) return { available: true, repaired: true, privateBus, expectedLogin: account };
+  if (state.inconclusive && !privateBus) return { available: null, expectedLogin: account };
   const hint = readOnly
     ? 'Automatic keyring configuration and unlock skipped.'
     : 'Start a password login session with KWallet PAM enabled or unlock the wallet in your desktop session, then retry.';

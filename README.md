@@ -33,7 +33,7 @@ gh-setup-git-identity
 
 - **Automatic identity setup**: Fetches username and email from GitHub
 - **Global and local configuration**: Configure git globally or per-repository
-- **Authentication recovery**: Starts login when signed out or when the active credential lacks email access
+- **Authentication recovery**: Starts login when signed out and preserves saved headless keyring logins with restricted email access
 - **Mismatch detection and repair**: Finds identities that differ from the GitHub account in every global config file (including files hidden by `GIT_CONFIG_GLOBAL`) and fixes them
 - **Verification**: `--verify` compares the git identity with the GitHub account and exits with code 1 on mismatch
 - **Reset**: `--reset` returns to clean defaults (no login, no gh credential helper, no git identity)
@@ -173,7 +173,11 @@ gh auth setup-git -h github.com
 
 ### When the Active Account Lacks Email Access
 
-GitHub CLI can be signed in with a credential that cannot read the account's primary email. If `gh api user/emails` reports missing email access, the CLI starts `gh auth login` once and retries both identity lookups for the account you authorize. Recovery uses the configured hostname and login options. For OAuth login, it adds the reported email scope when your requested scopes omit both `user` and `user:email`.
+GitHub CLI can be signed in with a credential that cannot read the account's primary email. On headless Linux, if `gh api user/emails` explicitly reports missing permission for a saved keyring login, the CLI keeps that login and uses the email returned by the authenticated profile. If the profile has no usable email, GitHub.com accounts with a numeric ID use `ID+USERNAME@users.noreply.github.com`. This is a commit address. It may differ from the primary email or an older account's [legacy noreply address](https://docs.github.com/en/account-and-profile/reference/email-addresses-reference#your-noreply-email-address).
+
+Setup, `--repair`, `--dry-run` and `--verify` use the same selection and report the address. A plain 404 without a permission hint, a changed account or an Enterprise host without a usable profile email stops setup before Git writes. To use the primary email, grant `user:email` access and run `--repair`.
+
+For other stored logins, the CLI starts `gh auth login` once on a missing permission and retries both identity lookups for the account you authorize. Recovery uses the configured hostname and login options. For OAuth login, it adds the reported email scope when your requested scopes omit both `user` and `user:email`. An explicit `--with-token` can still replace a restricted credential on an already unlocked keyring. Cancelling a GitHub CLI operation exits with status 130.
 
 If an environment token is active, replace it with a classic token that has `user:email` or `user`, or with a fine-grained user token that has **Email addresses: Read**. To use stored credentials or sign in with the browser, clear the environment token for the target host before rerunning the tool. [GitHub's email API permissions](https://docs.github.com/en/rest/users/emails#list-email-addresses-for-the-authenticated-user)
 
@@ -246,7 +250,7 @@ Verification failed: git identity does not match the GitHub account.
 Run gh-setup-git-identity --repair to fix it.
 ```
 
-`--verify` exits with code 1 when the identity is missing or differs from the GitHub account, so it can be used in scripts. If the GitHub account cannot be read, it only checks that an identity is set.
+`--verify` exits with code 1 when the identity is missing, differs from the GitHub account or only the username could be compared. A blocked headless keyring also exits with code 1. For other logins, if the account is entirely unavailable, verification reports whether the local identity is set and marks the comparison incomplete.
 
 Or by running the three verification commands directly:
 
@@ -288,7 +292,7 @@ This is useful when:
 - The git identity still belongs to a previously used GitHub account
 - You want to reconfigure git identity without going through the login flow again
 
-The `--repair` option requires an existing GitHub CLI login with access to the primary email. It reports authentication or permission errors without starting login.
+The `--repair` option requires an existing GitHub CLI login and a usable commit email. It reports authentication or permission errors without starting login.
 
 ### Resetting to Clean Defaults
 
@@ -311,7 +315,7 @@ Credentials from `GH_TOKEN`/`GITHUB_TOKEN` cannot be removed by logging out; `--
 
 ### Disabling Auto-Login
 
-By default, the tool starts GitHub CLI login when signed out or when the active account lacks email access. You can disable automatic login:
+By default, the tool starts GitHub CLI login when signed out and can retry a login that lacks email access, subject to the keyring and environment token rules above. You can disable automatic login:
 
 ```bash
 # Require a usable existing login
@@ -474,7 +478,7 @@ Get current git identity configuration.
 
 Compare the git identity with the GitHub account (`options.scope`, `options.hostname`).
 
-**Returns:** `Promise<{github, githubError, sources, mismatches, missing, overrides, matches}>` - `matches` is `true`/`false`, or `null` when the GitHub account could not be read
+**Returns:** `Promise<{github, githubError, sources, mismatches, missing, overrides, matches}>` - `matches` is `true`/`false`, or `null` when the account or email could not be compared and no mismatch was found
 
 #### `inspectGitIdentity(options?)`
 

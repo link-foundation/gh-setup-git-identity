@@ -84,8 +84,29 @@ test('CLI keeps the original authentication failure when recovery is disabled', 
   }
 });
 
-test('CLI attempts recovery once when login is canceled or permissions remain missing', () => {
-  for (const scenario of ['cancel', 'persistent', 'signed-out']) {
+test('CLI stops on login denial without reporting the previous API error as the cause', () => {
+  const { status, stdout, stderr, calls } = runCliWithMockAuth('cancel', ['--verbose']);
+  assert.equal(status, 1);
+  assert.ok(stderr.includes('GitHub login did not complete'));
+  assert.ok(!/Stack trace|HTTP 404/.test(stdout + stderr));
+  assert.equal(loginCalls(calls).length, 1);
+  assert.deepEqual(configCalls(calls), []);
+});
+
+test('CLI treats interrupted status, email and interactive login as cancellation', () => {
+  for (const scenario of ['interrupt-status', 'interrupt-email', 'interrupt-login']) {
+    const { status, stderr, calls } = runCliWithMockAuth(scenario, ['--verbose']);
+    assert.equal(status, 130, scenario + stderr);
+    assert.ok(stderr.includes('Operation cancelled.'));
+    assert.ok(!/Stack trace|authentication failed/.test(stderr));
+    assert.equal(loginCalls(calls).length, scenario === 'interrupt-login' ? 1 : 0);
+    assert.deepEqual(configCalls(calls), []);
+    assert.ok(!calls.some(s => s.startsWith('gh auth setup-git')));
+  }
+});
+
+test('CLI attempts recovery once when permissions remain missing', () => {
+  for (const scenario of ['persistent', 'signed-out']) {
     const { status, stderr, calls } = runCliWithMockAuth(scenario);
     assert.equal(status, 1, scenario);
     assert.ok(stderr.includes('This API operation needs the "user" scope.'));
