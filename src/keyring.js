@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -115,6 +115,31 @@ async function waitForService(child) {
   return state;
 }
 
+// Some shells drop PAM_KWALLET5_LOGIN while the login daemon is still
+// waiting. Only discover sockets in the user's private runtime directory.
+// pam_kwallet_init forwards its environment, so limit what we send there.
+function pendingLogin() {
+  const env = process.env;
+  if (env.PAM_KWALLET5_LOGIN) return env;
+  const uid = process.getuid();
+  const runtime = env.XDG_RUNTIME_DIR || `/run/user/${uid}`;
+  const path = join(runtime, 'kwallet5.socket');
+  try {
+    const dir = lstatSync(runtime);
+    if (!dir.isDirectory() || dir.uid !== uid || (dir.mode & 0o077)) return;
+    const socket = lstatSync(path);
+    if (!socket.isSocket() || socket.uid !== uid) return;
+  } catch {
+    return;
+  }
+  const login = { PAM_KWALLET5_LOGIN: path, XDG_RUNTIME_DIR: runtime };
+  for (const key of ['HOME', 'USER', 'PATH', 'LANG', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'LD_LIBRARY_PATH',
+    'QT_QPA_PLATFORM', 'DBUS_SESSION_BUS_ADDRESS']) {
+    if (env[key]) login[key] = env[key];
+  }
+  return login;
+}
+
 // A session predating PAM setup has no login secret to forward. Prefer the
 // system's su stack. Without permission to configure it, the installed wallet
 // module can still run as the current user in a private PAM transaction.
@@ -162,12 +187,13 @@ export async function unlock(state, freshLogin = false, verbose = false) {
   // A PAM-started daemon is already waiting for its environment. Give it
   // priority over a new instance, which would have no login password.
   const init = initScripts.find((file) => existsSync(file));
+  const login = !freshLogin && init && pendingLogin();
   if (freshLogin) {
     if (!init || !initWithPam(init, freshLogin)) return state;
     state = await waitForService();
-  } else if (init && process.env.PAM_KWALLET5_LOGIN) {
+  } else if (login) {
     console.log('Completing KWallet PAM initialization for this session...');
-    const result = spawnSync(init, [], { stdio: 'ignore', timeout: 3000, killSignal: 'SIGKILL' });
+    const result = spawnSync(init, [], { env: login, stdio: 'ignore', timeout: 3000, killSignal: 'SIGKILL' });
     if (verbose && result.status !== 0) console.log(`KWallet PAM initialization failed (${result.error?.code ?? result.signal ?? result.status}).`);
     state = result.status === 0 ? await waitForService() : inspectWallet();
   }
@@ -231,7 +257,7 @@ export async function prepareKeyring(config) {
     // registering. Route the one-shot init to a fresh bus before using it,
     // but only if the existing daemon confirms the native wallet is closed.
     if (!privateBus) {
-      const blockedLogin = wallet && env.PAM_KWALLET5_LOGIN && state.status === 'locked' &&
+      const blockedLogin = wallet && state.status === 'locked' && pendingLogin() &&
         nativeLock(state.owner, state.daemon);
       if (state.noBus || state.nativeLocked || blockedLogin) runOnPrivateBus();
     }

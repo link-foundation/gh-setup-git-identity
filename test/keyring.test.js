@@ -1,5 +1,6 @@
 import { test, assert } from 'test-anywhere';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -140,7 +141,7 @@ function runWallet(wallet, args = [], env = {}, files = {}) {
     entrypoint: ['--preload', preload, cliPath],
     env: {
       DISPLAY: '', WAYLAND_DISPLAY: '', DBUS_SESSION_BUS_ADDRESS: 'unix:path=<home>/bus',
-      PAM_KWALLET5_LOGIN: '', XDG_DATA_HOME: '<home>/.local/share', WALLET: wallet, ...env
+      PAM_KWALLET5_LOGIN: '', XDG_RUNTIME_DIR: '<home>/run', XDG_DATA_HOME: '<home>/.local/share', WALLET: wallet, ...env
     },
     files: {
       '.config/gh/hosts.yml': hosts,
@@ -183,6 +184,11 @@ touch "$HOME/started"
 `, { mode: 0o755 });
       }
       writeFileSync(join(home, 'pam_kwallet_init'), `#!/bin/sh
+case "$PAM_KWALLET5_LOGIN" in
+  */kwallet5.socket)
+    test -z "$UNRELATED_SECRET" && test "$QT_QPA_PLATFORM" = offscreen && touch "$HOME/open"
+    exit $? ;;
+esac
 echo "pam_kwallet_init $QT_QPA_PLATFORM" >> "$MOCK_CALLS"
 [ "$PAM_KWALLET5_LOGIN" != stale ] || exit 1
 touch "$HOME/open"
@@ -348,6 +354,29 @@ if (process.platform === 'linux' && process.versions.bun) {
     assert.equal(status, 0, stderr);
     assert.ok(calls.includes('pam_kwallet_init offscreen'));
     assert.ok(!calls.some((call) => call.includes('.Unlock') || call.startsWith('ksecretd')));
+  });
+
+  test('recover a missing PAM variable only from a private runtime socket', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wallet-runtime-'));
+    const server = createServer();
+    try {
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(join(dir, 'kwallet5.socket'), resolve);
+      });
+      const env = { XDG_RUNTIME_DIR: dir, UNRELATED_SECRET: 'do-not-forward', REQUIRE_PAM: '1' };
+      const result = runWallet('early', [], env);
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+      assert.ok(result.stdout.includes('Completing KWallet PAM initialization'));
+      assert.ok(!result.calls.some((call) => /^(su |wallet-pam |ksecretd)|\.Unlock/.test(call)));
+      chmodSync(dir, 0o755);
+      const shared = runWallet('early', [], env);
+      assert.equal(shared.status, 1);
+      assert.ok(!shared.stdout.includes('Completing KWallet PAM initialization'));
+    } finally {
+      server.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('an early locked daemon does not consume the pending PAM login on the wrong bus', () => {

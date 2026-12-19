@@ -81,10 +81,13 @@ rm "$root/.gitconfig"
 
 # Match the report with a competing Secret Service. Try both a pending PAM
 # login and a session that requires fresh authentication via the fixture.
-for pending in 1 ''; do
+for pending in 1 lost-env ''; do
+    session=()
+    if [[ -n $pending ]]; then session+=("$root/session"); fi
+    if [[ $pending == lost-env ]]; then session+=(/usr/bin/env -u PAM_KWALLET5_LOGIN); fi
     "${sandbox[@]}" CONFIG="$PWD/src/kwallet-config.js" INIT="$init" PENDING="$pending" \
         PYTHONPATH="${PYTHONPATH:-}" dbus-run-session -- "/usr/bin/python3" \
-        experiments/issue-39-secret-service.py ${pending:+"$root/session"} "$(command -v bun)" \
+        experiments/issue-39-secret-service.py "${session[@]}" "$(command -v bun)" \
         --preload "$root/test.js" src/cli.js --repair --verbose
     test "$(git config --file "$root/.gitconfig" user.email)" = fixture@example.test
     rm "$root/.gitconfig"
