@@ -297,7 +297,7 @@ async function main() {
       process.exit(configurePam() ? 0 : 1);
     }
 
-    const keyring = await prepareKeyring(config);
+    let keyring = await prepareKeyring(config);
     if (keyring?.error && !config.verify) throw new Error(keyring.error);
 
     // Handle --verify mode
@@ -323,6 +323,7 @@ async function main() {
       const retry = await prepareKeyring(config);
       if (retry?.error) throw new Error(retry.error);
       if (!retry?.repaired) throw error;
+      keyring = retry;
       authenticated = await isGhAuthenticated(statusOptions);
     }
     const skipAutoLogin = config.repair || !config.autoLogin || config.dryRun;
@@ -339,7 +340,7 @@ async function main() {
     };
 
     if (!authenticated) {
-      if (keyring && !keyring.available) {
+      if (keyring && (!keyring.available || keyring.repaired || keyring.privateBus)) {
         throw new Error('Could not confirm keyring access. Check D-Bus and KWallet before retrying. Saved GitHub credentials were left intact.');
       }
       if (skipAutoLogin) {

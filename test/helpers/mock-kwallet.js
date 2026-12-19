@@ -1,14 +1,34 @@
 // Preload only in isolated CLI subprocesses. Never edit the runner's /etc or
 // contact its PAM daemon, even when tests run with write privileges.
 import { mock } from 'bun:test';
+import * as commands from 'node:child_process';
+import { appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 import * as config from '../../src/kwallet-config.js';
 
 const configure = config.configurePam;
+const suReady = config.suReady;
+const pam = { dir: join(process.env.HOME, 'pam.d'), module: 'pam_kwallet5.so' };
 mock.module('../../src/kwallet-config.js', () => ({
   ...config,
   initScripts: [join(process.env.HOME, 'pam_kwallet_init')],
-  configurePam: () => configure({ dir: join(process.env.HOME, 'pam.d'), module: 'pam_kwallet5.so' })
+  configurePam: () => configure(pam),
+  suReady: () => suReady({ ...pam, uid: 1000 })
+}));
+
+// Model an interactive terminal without ever calling the host's su.
+if (process.env.MOCK_TTY) Object.defineProperty(process.stdin, 'isTTY', { value: true });
+const execute = commands.spawnSync;
+mock.module('node:child_process', () => ({
+  ...commands,
+  spawnSync(command, args, options) {
+    if (command !== '/usr/bin/su') return execute(command, args, options);
+    appendFileSync(process.env.MOCK_CALLS, `su ${args.join(' ')}\n`);
+    if (!process.env.MOCK_TTY || process.env.SU_DENIED || options.env.PAM_KWALLET5_LOGIN) return { status: 1 };
+    return execute('/bin/sh', ['-c', args[3], ...args.slice(6)], {
+      ...options, env: { ...options.env, PAM_KWALLET5_LOGIN: 'fresh' }
+    });
+  }
 }));
 
 // Keep the race regression fast without a production environment override.

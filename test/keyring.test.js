@@ -58,7 +58,7 @@ test('PAM escalates only with noninteractive sudo and gives recovery instruction
         assert.equal(warnings.length, 0);
       } else {
         assert.equal(calls.length, 2);
-        assert.ok(warnings[0].includes('sshd') && warnings[0].includes('sudo gh-setup-git-identity'));
+        assert.ok(warnings[0].includes('sshd') && warnings[0].includes('sudo -v && gh-setup-git-identity'));
       }
     }
   } finally {
@@ -68,6 +68,27 @@ test('PAM escalates only with noninteractive sudo and gives recovery instruction
 
 const dbus = `#!/bin/sh
 echo "dbus-send $*" >> "$MOCK_CALLS"
+if [ "$WALLET" = early ] && [ "$DBUS_SESSION_BUS_ADDRESS" = private ]; then WALLET=pending; fi
+if [ "$WALLET" = conflict ] || [ "$WALLET" = disabled ] || [ "$WALLET" = stale ]; then
+  if [ "$DBUS_SESSION_BUS_ADDRESS" = private ]; then
+    WALLET=stopped
+  elif [ "$DBUS_SESSION_BUS_ADDRESS" = pam ]; then
+    WALLET=pending
+  elif [ "$WALLET" = stale ]; then
+    echo 'Failed to open connection to "session" message bus' >&2
+    exit 1
+  elif [ "$WALLET" = disabled ]; then
+    case "$*" in
+      *ListNames*) echo 'string "org.kde.kwalletd6"'; exit 0 ;;
+    esac
+  else
+    case "$*" in
+      *ListNames*) echo 'string "org.freedesktop.secrets"'; exit 0 ;;
+      *GetNameOwner*) echo 'string ":1.77"'; exit 0 ;;
+      *Unlock*) exit 1 ;;
+    esac
+  fi
+fi
 case "$*" in
   *ListNames*)
     if [ "$WALLET" = pending ] && [ ! -e "$HOME/ready" ]; then
@@ -92,7 +113,14 @@ case "$*" in
     if [ "$WALLET" = open ] || [ -e "$HOME/open" ] || { [ "$WALLET" = race ] && [ ! -e "$HOME/timed-out" ]; }; then echo 'variant boolean false'
     else echo 'variant boolean true'; fi ;;
   *Unlock*)
-    if [ "$WALLET" != refused ]; then touch "$HOME/open"; fi ;;
+    if [ "$WALLET" = native ] || [ "$WALLET" = refused ]; then
+      echo 'array [] object path "/org/freedesktop/secrets/prompt/p0"'
+      exit 0
+    fi
+    if [ -z "$REQUIRE_PAM" ]; then touch "$HOME/open"; fi ;;
+  *KWallet.isOpen*)
+    if [ "$WALLET" = native ]; then echo 'boolean true'; else echo 'boolean false'; fi ;;
+  *Prompt.Prompt*) touch "$HOME/open" ;;
   *) exit 1 ;;
 esac
 `;
@@ -100,7 +128,7 @@ esac
 const preload = fileURLToPath(new URL('./helpers/mock-kwallet.js', import.meta.url));
 const hosts = 'github.com:\n  user: me\n';
 function runWallet(wallet, args = [], env = {}, files = {}) {
-  return runCliWithMockAuth('healthy', args, {
+  return runCliWithMockAuth(env.SIGNED_OUT ? 'signed-out' : 'healthy', args, {
     entrypoint: ['--preload', preload, cliPath],
     env: {
       DISPLAY: '', WAYLAND_DISPLAY: '', DBUS_SESSION_BUS_ADDRESS: 'unix:path=<home>/bus',
@@ -128,12 +156,24 @@ if [ "$1" = api ]; then echo fixture; fi
 `, { mode: 0o755 });
       }
       writeFileSync(join(bin, 'dbus-send'), dbus, { mode: 0o755 });
+      writeFileSync(join(bin, 'dbus-run-session'), `#!/bin/sh
+echo "dbus-run-session" >> "$MOCK_CALLS"
+test "$1" = -- || exit 1
+shift
+if [ "$DBUS_SESSION_BUS_ADDRESS" = private ]; then
+  export DBUS_SESSION_BUS_ADDRESS=pam
+else
+  export DBUS_SESSION_BUS_ADDRESS=private
+fi
+exec "$@"
+`, { mode: 0o755 });
       writeFileSync(join(bin, 'ksecretd'), `#!/bin/sh
 echo "ksecretd $QT_QPA_PLATFORM" >> "$MOCK_CALLS"
 touch "$HOME/started"
 `, { mode: 0o755 });
       writeFileSync(join(home, 'pam_kwallet_init'), `#!/bin/sh
 echo "pam_kwallet_init $QT_QPA_PLATFORM" >> "$MOCK_CALLS"
+[ "$PAM_KWALLET5_LOGIN" != stale ] || exit 1
 touch "$HOME/open"
 `, { mode: 0o755 });
     },
@@ -145,6 +185,88 @@ touch "$HOME/open"
 }
 
 if (process.platform === 'linux' && process.versions.bun) {
+  test('a locked Secret Service without a KDE owner uses the saved KWallet on a private bus', () => {
+    for (const args of [[], ['--repair']]) {
+      const { calls, status, inspected, stdout, stderr } = runWallet('conflict', [...args, '--verbose']);
+      assert.equal(status, 0, stdout + stderr);
+      assert.ok(stdout.includes('KWallet running: false'));
+      const session = calls.indexOf('dbus-run-session');
+      const start = calls.indexOf('ksecretd offscreen');
+      const gh = calls.findIndex((call) => call.startsWith('gh '));
+      assert.ok(session > 0 && session < start && start < gh, calls.join('\n'));
+      assert.ok(!calls.some((call) => call.includes('--dest=:1.77') && call.includes('.Unlock')));
+      assert.deepEqual(loginCalls(calls), []);
+      assert.equal(configCalls(calls).length, 2);
+      assert.deepEqual(inspected.slice(0, 2), [hosts, 'saved wallet']);
+      assert.ok(inspected[4].includes('apiEnabled=true'));
+      assert.ok(inspected[7].includes('force_run'));
+    }
+  });
+
+  test('a private bus never substitutes a new GitHub login for missing saved credentials', () => {
+    const { status, calls, stderr } = runWallet('conflict', [], { SIGNED_OUT: '1' });
+    assert.equal(status, 1);
+    assert.ok(calls.some((call) => call.startsWith('gh auth status')));
+    assert.deepEqual(loginCalls(calls), []);
+    assert.ok(stderr.includes('left intact'));
+  });
+
+  test('recover from a stale bus address or a daemon started with its Secret Service API disabled', () => {
+    for (const wallet of ['stale', 'disabled']) {
+      const { calls, status, inspected, stderr } = runWallet(wallet);
+      assert.equal(status, 0, stderr);
+      const isolated = calls.indexOf('dbus-run-session');
+      assert.ok(isolated > 0 && calls.indexOf('ksecretd offscreen') > isolated);
+      assert.ok(inspected[4].includes('apiEnabled=true'));
+      assert.deepEqual(loginCalls(calls), []);
+    }
+  });
+
+  test('a locked wallet falls back once to same-user PAM on a terminal', () => {
+    const env = { MOCK_TTY: '1', REQUIRE_PAM: '1', PAM_KWALLET5_LOGIN: 'stale' };
+    const { status, stderr, stdout, calls } = runWallet('conflict', ['--repair'], env);
+    assert.equal(status, 0, stdout + stderr);
+    const su = calls.findIndex((call) => call.startsWith('su '));
+    const init = calls.lastIndexOf('pam_kwallet_init offscreen');
+    const gh = calls.findIndex((call) => call.startsWith('gh auth status'));
+    assert.ok(su > calls.findIndex((call) => call.includes('.Unlock')) && su < init && init < gh);
+    assert.equal(calls.filter((call) => call.startsWith('su ')).length, 1);
+    assert.deepEqual(loginCalls(calls), []);
+    assert.ok(calls.some((call) => call.includes('QCoreApplication.quit')));
+    const denied = runWallet('conflict', [], { ...env, SU_DENIED: '1' });
+    assert.equal(denied.status, 1);
+    assert.equal(denied.calls.filter((call) => call.startsWith('su ')).length, 1);
+    assert.ok(!denied.calls.some((call) => call.startsWith('gh ')));
+  });
+
+  test('complete a pending Secret Service request only for a natively open wallet', () => {
+    const { status, stderr, calls } = runWallet('native');
+    assert.equal(status, 0, stderr);
+    const native = calls.findIndex((call) => call.includes('--dest=:1.43 /modules/kwalletd6 org.kde.KWallet.isOpen string:kdewallet'));
+    const prompt = calls.findIndex((call) => call.includes('--dest=:1.43 /org/freedesktop/secrets/prompt/p0 org.freedesktop.Secret.Prompt.Prompt'));
+    const check = calls.findLastIndex((call) => call.includes('.Properties.Get'));
+    assert.ok(native > 0 && native < prompt && prompt < check && check < calls.findIndex((call) => call.startsWith('gh ')));
+    assert.ok(!calls.some((call) => call.startsWith('su ')));
+  });
+
+  test('no terminal or token input never starts su after a refused unlock', () => {
+    for (const [args, env] of [[[], {}], [['--with-token'], { MOCK_TTY: '1' }]]) {
+      const { calls, status } = runWallet('refused', args, env);
+      assert.equal(status, 1);
+      assert.ok(!calls.some((call) => /^(su |gh |dbus-run-session)|QCoreApplication.quit|Prompt.Prompt/.test(call)));
+    }
+  });
+
+  test('provider conflicts respect inspection modes, opt-outs and missing wallet files', () => {
+    for (const [args, env] of [[['--verify']], [['--dry-run']], [['--no-keyring-fix']],
+      [[], { GH_SETUP_GIT_IDENTITY_NO_KEYRING_FIX: 'true' }], [[], { XDG_DATA_HOME: '<home>/empty' }]]) {
+      const { calls, inspected, stdout } = runWallet('conflict', args, env);
+      assert.ok(stdout.includes('locked'));
+      assert.ok(!calls.some((call) => /^(gh |dbus-run-session|ksecretd|pam_kwallet_init)|\.Unlock/.test(call)));
+      assert.deepEqual(inspected.slice(2, 6), ['# keep', null, null, '@include common-auth\n']);
+    }
+  });
+
   test('setup and repair start the daemon offscreen, unlock and recheck before gh', () => {
     for (const args of [[], ['--repair']]) {
       const { calls, status, inspected, stderr } = runWallet('stopped', args);
@@ -174,6 +296,16 @@ if (process.platform === 'linux' && process.versions.bun) {
     assert.equal(status, 0, stderr);
     assert.ok(calls.includes('pam_kwallet_init offscreen'));
     assert.ok(!calls.some((call) => call.includes('.Unlock') || call.startsWith('ksecretd')));
+  });
+
+  test('an early locked daemon does not consume the pending PAM login on the wrong bus', () => {
+    const { status, stderr, calls } = runWallet('early', [], { PAM_KWALLET5_LOGIN: '<home>/socket' });
+    assert.equal(status, 0, stderr);
+    const native = calls.findIndex((call) => call.includes('KWallet.isOpen'));
+    const bus = calls.indexOf('dbus-run-session');
+    const init = calls.indexOf('pam_kwallet_init offscreen');
+    assert.ok(native > 0 && native < bus && bus < init && init < calls.findIndex((call) => call.startsWith('gh ')));
+    assert.ok(!calls.some((call) => call.startsWith('su ') || call.includes('.Unlock')));
   });
 
   test('a lock between preflight and status triggers one repair and retry', () => {

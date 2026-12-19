@@ -1,11 +1,11 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { load, FAILSAFE_SCHEMA } from 'js-yaml';
 import { environmentTokenVariable } from './index.js';
-import { configurePam, configureUser, initScripts } from './kwallet-config.js';
+import { configurePam, configureUser, initScripts, suReady } from './kwallet-config.js';
 
 const secrets = 'org.freedesktop.secrets';
 const service = 'org.freedesktop.Secret.Service';
@@ -21,10 +21,14 @@ export function usesKeyring(yaml, hostname) {
 
 // Use a fresh, bounded connection for each operation. Address the unique owner
 // so even a race with shutdown cannot activate a service during --verify.
-function call(destination, path, method, ...args) {
-  const result = spawnSync('dbus-send', [
+function send(destination, path, method, ...args) {
+  return spawnSync('dbus-send', [
     '--session', '--print-reply', '--reply-timeout=1000', `--dest=${destination}`, path, method, ...args
-  ], { encoding: 'utf8', timeout: 1500, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'ignore'] });
+  ], { encoding: 'utf8', timeout: 1500, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
+function call(...args) {
+  const result = send(...args);
   return result.status === 0 ? result.stdout : '';
 }
 
@@ -33,22 +37,47 @@ function getOwner(name) {
   return reply.match(/string "(:[\d.]+)"/)?.[1];
 }
 
+function nativeLock(owner, daemon) {
+  if (!owner || !daemon?.startsWith('org.kde.kwalletd')) return;
+  const path = '/modules/' + daemon.split('.').pop();
+  const reply = call(owner, path, 'org.kde.KWallet.isOpen', 'string:kdewallet');
+  if (reply.includes('boolean true')) return false;
+  if (reply.includes('boolean false')) return true;
+}
+
 export function inspectWallet() {
-  if (!process.env.DBUS_SESSION_BUS_ADDRESS) return { status: 'no session D-Bus address' };
-  const names = call(bus, '/org/freedesktop/DBus', bus + '.ListNames');
-  if (!names) return { status: 'D-Bus probe inconclusive (check dbus-send and the session bus)' };
-  const daemons = [...names.matchAll(/"(org\.kde\.(?:kwalletd[56]|ksecretd|secretservicecompat))"/g)];
+  if (!process.env.DBUS_SESSION_BUS_ADDRESS) return { noBus: true, status: 'no session D-Bus address' };
+  const probe = send(bus, '/org/freedesktop/DBus', bus + '.ListNames');
+  if (probe.stderr?.startsWith('Failed to open connection')) return { noBus: true, status: 'session D-Bus unavailable' };
+  const names = probe.status === 0 && probe.stdout;
+  if (!names) return { inconclusive: true, status: 'D-Bus probe inconclusive (check dbus-send and the session bus)' };
+  const daemons = [...names.matchAll(/"(org\.kde\.(?:kwalletd[56]?|ksecretd6?|secretservicecompat))"/g)];
   const running = daemons.length > 0;
-  if (!names.includes(`"${secrets}"`)) return { running, status: 'Secret Service unavailable' };
+  if (!names.includes(`"${secrets}"`)) {
+    const daemon = daemons.find(([, name]) => name.startsWith('org.kde.kwalletd'))?.[1];
+    const nativeLocked = daemon && nativeLock(getOwner(daemon), daemon);
+    return { running, nativeLocked, status: 'Secret Service unavailable' };
+  }
   const owner = getOwner(secrets);
-  const otherProvider = owner && !daemons.some(([, name]) => getOwner(name) === owner);
+  const daemon = owner && daemons.find(([, name]) => getOwner(name) === owner)?.[1];
+  const otherProvider = owner && !daemon;
   const alias = owner && call(owner, root, service + '.ReadAlias', 'string:default');
   const collection = alias?.match(/object path "(\/org\/freedesktop\/secrets\/[\w/]+)"/)?.[1];
   const locked = collection && call(owner, collection, bus + '.Properties.Get',
     'string:org.freedesktop.Secret.Collection', 'string:Locked');
   const value = locked?.match(/boolean (true|false)/)?.[1];
   const status = value ? (value === 'true' ? 'locked' : 'unlocked') : 'Secret Service unresponsive or missing default collection';
-  return { running, status, owner, collection, otherProvider };
+  return { running, status, owner, collection, otherProvider, daemon };
+}
+
+// Keep the isolated bus alive through status, API calls and Git setup. Never
+// stop or replace a competing provider on the user's session bus.
+function runOnPrivateBus(mode = 'wallet') {
+  const child = spawnSync('dbus-run-session', ['--', process.execPath, ...process.execArgv, ...process.argv.slice(1)], {
+    stdio: 'inherit', env: { ...process.env, GH_SETUP_GIT_IDENTITY_TEMPORARY_BUS: mode }
+  });
+  if (child.error) throw new Error('Cannot start a private KWallet session. Check that dbus-run-session is installed.');
+  process.exit(child.status ?? 1);
 }
 
 async function startDaemon() {
@@ -77,25 +106,57 @@ async function waitForService() {
   return state;
 }
 
-export async function unlock(state) {
+// A session predating PAM setup has no login secret to forward. Let su
+// authenticate the same user directly on the terminal. Only the installed
+// helper runs in the new PAM session. Never read or pipe the user's password.
+function initWithSu(init) {
+  const env = { ...process.env };
+  delete env.PAM_KWALLET5_LOGIN;
+  console.log('KWallet needs a fresh password login. su may ask for your Linux login password.');
+  const result = spawnSync('/usr/bin/su', [
+    '-s', '/bin/sh', '-c', 'test -n "$PAM_KWALLET5_LOGIN" && exec "$1"', '--', userInfo().username, 'sh', init
+  ], { env, stdio: 'inherit', timeout: 60000 });
+  if (result.status !== 0) console.warn('Could not start a KWallet PAM session with su.');
+  return result.status === 0;
+}
+
+async function unlockCollection({ owner, collection, daemon }) {
+  const reply = call(owner, root, service + '.Unlock', 'array:objpath:' + collection);
+  const prompt = reply.match(/object path "(\/org\/freedesktop\/secrets\/prompt\/\w+)"/)?.[1];
+  // KWallet 5 can report Locked even after PAM opened the native wallet.
+  // Complete the pending request only when the same daemon confirms that
+  // kdewallet is already open. Otherwise it could display a password dialog.
+  if (prompt && collection === root + '/collection/kdewallet' && nativeLock(owner, daemon) === false) {
+    call(owner, prompt, 'org.freedesktop.Secret.Prompt.Prompt', 'string:');
+    // Prompt completes asynchronously. Bound retries to this owner.
+    for (let i = 0; i < 5; i++) {
+      await delay(100);
+      const state = inspectWallet();
+      if (state.owner !== owner || state.status !== 'locked') return state;
+    }
+  }
+  return inspectWallet();
+}
+
+export async function unlock(state, useSu = false) {
   process.env.QT_QPA_PLATFORM = 'offscreen';
   // A PAM-started daemon is already waiting for its environment. Give it
   // priority over a new instance, which would have no login password.
   const init = initScripts.find((file) => existsSync(file));
-  if (init && process.env.PAM_KWALLET5_LOGIN) {
+  if (useSu) {
+    if (!init || !initWithSu(init)) return state;
+    state = await waitForService();
+  } else if (init && process.env.PAM_KWALLET5_LOGIN) {
     console.log('Completing KWallet PAM initialization for this session...');
     const result = spawnSync(init, [], { stdio: 'ignore', timeout: 3000, killSignal: 'SIGKILL' });
     state = result.status === 0 ? await waitForService() : inspectWallet();
   }
-  if (state.running === false && !state.owner) {
+  if (!useSu && state.running === false && !state.owner) {
     await startDaemon();
     state = await waitForService();
   }
   if (state.status === 'locked' && !state.otherProvider) {
-    // Unlock may return a Prompt path. Never try to display it offscreen or
-    // assume a successful method return means the wallet actually opened.
-    call(state.owner, root, service + '.Unlock', 'array:objpath:' + state.collection);
-    state = inspectWallet();
+    state = await unlockCollection(state);
   }
   return state;
 }
@@ -125,35 +186,58 @@ export async function prepareKeyring(config) {
 
   let state = inspectWallet();
   const readOnly = verify || dryRun || reset || !keyringFix;
+  const privateBus = env.GH_SETUP_GIT_IDENTITY_TEMPORARY_BUS;
   if (readOnly || verbose || state.status !== 'unlocked') {
     console.log(`Headless keyring for ${hostname}: ${state.status}. KWallet file ${wallet ? 'present' : 'absent'}.`);
   }
-  if (verbose) console.log(`Session bus address ${env.DBUS_SESSION_BUS_ADDRESS ? 'set' : 'missing'}, KWallet running: ${state.running ?? 'unknown'}`);
-  if (state.status === 'unlocked') return { available: true };
-  // Neither a stale wallet file nor a missing probe utility establishes that
-  // KWallet needs repair. Do not change PAM for a different provider.
+  if (verbose) {
+    console.log(`Session bus address ${env.DBUS_SESSION_BUS_ADDRESS ? 'set' : 'missing'}, KWallet running: ${state.running ?? 'unknown'}`);
+    if (state.owner) console.log(`Secret Service owner ${state.owner}, KWallet: ${!state.otherProvider}, collection: ${state.collection ?? 'unknown'}`);
+  }
+  if (state.status === 'unlocked' && !(privateBus && state.otherProvider)) return { available: true, privateBus };
+  // A locked provider can win the bus name before KDE starts on an SSH
+  // login. Try the on-disk wallet separately, without sending unlock requests
+  // to the competing owner or stopping any service on the original bus.
+  if (state.otherProvider && !readOnly && wallet && !state.running && !privateBus) {
+    console.log('Another service owns org.freedesktop.secrets. Trying KWallet on a private session bus.');
+    runOnPrivateBus();
+  }
   if (state.otherProvider) {
     return { available: false, error: `Secret Service: ${state.status}. Unlock your active keyring and retry. KWallet was left unchanged.` };
   }
-  if (!wallet && !state.running) return;
-  if (state.running === undefined && env.DBUS_SESSION_BUS_ADDRESS) return { available: null };
+  if (!wallet && !state.running && !privateBus) return;
+  if (state.inconclusive && !privateBus) return { available: null };
   if (!readOnly) {
-    configureUser(home, configDir);
-    configurePam();
-    if (!env.DBUS_SESSION_BUS_ADDRESS && !env.GH_SETUP_GIT_IDENTITY_TEMPORARY_BUS) {
-      // No user bus (e.g. a minimal TTY). Keep the temporary bus alive for
-      // the entire CLI invocation and let dbus-run-session clean it up.
-      const child = spawnSync('dbus-run-session', ['--', process.execPath, ...process.argv.slice(1)], {
-        stdio: 'inherit', env: { ...env, GH_SETUP_GIT_IDENTITY_TEMPORARY_BUS: '1' }
-      });
-      if (!child.error) process.exit(child.status ?? 1);
-    } else {
-      state = await unlock(state);
+    // A daemon started before PAM can block the login instance from
+    // registering. Route the one-shot init to a fresh bus before using it,
+    // but only if the existing daemon confirms the native wallet is closed.
+    if (!privateBus) {
+      const blockedLogin = wallet && env.PAM_KWALLET5_LOGIN && state.status === 'locked' &&
+        nativeLock(state.owner, state.daemon);
+      if (state.noBus || state.nativeLocked || blockedLogin) runOnPrivateBus();
+    }
+    const freshLogin = privateBus === 'pam';
+    const canUseSu = () => wallet && process.stdin.isTTY && !config.withToken &&
+      initScripts.some((file) => existsSync(file)) && suReady();
+    if (!freshLogin) {
+      configureUser(home, configDir);
+      configurePam();
+    }
+    const emptyBus = privateBus && state.running === false && !state.owner;
+    state = await unlock(state, freshLogin && emptyBus && canUseSu());
+    if (emptyBus && state.owner && !state.otherProvider) {
+      // kwalletd5 can outlive dbus-run-session. Quit only the unique owner
+      // that appeared on our previously empty private bus during unlock.
+      process.once('exit', () => call(state.owner, '/MainApplication', 'org.qtproject.Qt.QCoreApplication.quit'));
     }
     console.log(`KWallet after automatic setup: ${state.status}.`);
+    if (!freshLogin && !state.otherProvider && state.status === 'locked' && canUseSu()) {
+      // Older kwalletd releases cannot take over an already registered name.
+      runOnPrivateBus('pam');
+    }
   }
-  if (state.status === 'unlocked') return { available: true, repaired: true };
-  if (state.running === undefined && env.DBUS_SESSION_BUS_ADDRESS) return { available: null };
+  if (state.status === 'unlocked' && !state.otherProvider) return { available: true, repaired: true };
+  if (state.inconclusive && !privateBus) return { available: null };
   const hint = readOnly
     ? 'Automatic keyring configuration and unlock skipped.'
     : 'Start a password login session with KWallet PAM enabled or unlock the wallet in your desktop session, then retry.';

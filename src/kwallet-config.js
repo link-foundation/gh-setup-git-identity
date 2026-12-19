@@ -101,6 +101,14 @@ function run(command, args) {
   return spawnSync(command, args, { stdio: 'ignore', timeout: 5000, killSignal: 'SIGKILL' }).status === 0;
 }
 
+// Other services may be missing or read-only. Check su's actual stack before
+// attempting an authentication that would otherwise have no effect.
+export function suReady({ dir = '/etc/pam.d', module = installedModule(), uid = process.getuid() } = {}) {
+  if (!uid || !module || !existsSync('/usr/bin/su')) return false;
+  const text = readOptional(join(dir, 'su'));
+  return pamEdits(text, module).length === 0;
+}
+
 export function configurePam({
   dir = '/etc/pam.d', module = installedModule(), execute = run, log = console.log, warn = console.warn
 } = {}) {
@@ -127,7 +135,7 @@ export function configurePam({
     if (!execute('/usr/bin/sed', args)) {
       sudo ??= execute('/usr/bin/sudo', ['-n', 'true']);
       if (!sudo || !execute('/usr/bin/sudo', ['-n', '/usr/bin/sed', ...args])) {
-        warn(`Cannot update ${file} for KWallet auto-unlock (${module}, optional auth and session with auto_start force_run). Rerun with sudo: sudo gh-setup-git-identity --configure-kwallet-pam`);
+        warn(`Cannot update ${file} for KWallet auto-unlock (${module}, optional auth and session with auto_start force_run). Authorize sudo and rerun as your user: sudo -v && gh-setup-git-identity --configure-kwallet-pam`);
         success = false;
         continue;
       }

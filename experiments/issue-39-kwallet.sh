@@ -1,0 +1,97 @@
+#!/bin/bash
+# Run as a non-root user on Ubuntu 24.04 with gh, Bun, dbus-next, libkf5wallet-bin,
+# libqca-qt5-2-plugins, libpam-kwallet5, socat, libsecret-tools, libnss-wrapper,
+# libpam0g-dev and dbus-run-session. PREFIX may point to extracted packages.
+set -eu
+prefix=${PREFIX:-}
+arch=$(cc -dumpmachine)
+lib=$prefix/usr/lib/$arch
+module=$prefix/lib/$arch/security/pam_kwallet5.so
+init=$prefix/usr/share/libpam-kwallet-common/pam_kwallet_init
+root=$(mktemp -d)
+trap 'rm -r "$root"' EXIT
+# The fixture's home, PAM stack and encrypted wallet are all temporary.
+cc -I"$prefix/usr/include" experiments/issue-39-pam.c -l:libpam.so.0 -o "$root/session"
+mkdir -p "$root/.local/share/kwalletd" "$root/.config/gh"
+echo "wallet-fixture:x:$(id -u):$(id -g)::$root:/bin/sh" > "$root/passwd"
+echo "wallet-fixture:x:$(id -g):" > "$root/group"
+cat > "$root/wallet-test" <<RULES
+auth required pam_permit.so
+-auth optional $module
+session required pam_permit.so
+-session optional $module auto_start force_run kwalletd=$prefix/usr/bin/kwalletd5
+RULES
+printf '[org.freedesktop.secrets]\napiEnabled=true\n' > "$root/.config/kwalletrc"
+printf 'github.com:\n  user: fixture\n  users:\n    fixture:\n' > "$root/.config/gh/hosts.yml"
+sandbox=(env -i HOME="$root" REAL_GH="$(command -v gh)" PATH="$root:$prefix/usr/bin:$PATH" LD_PRELOAD="$lib/libnss_wrapper.so"
+    NSS_WRAPPER_PASSWD="$root/passwd" NSS_WRAPPER_GROUP="$root/group"
+    XDG_RUNTIME_DIR="$root" LD_LIBRARY_PATH="$lib" QCA_PLUGIN_PATH="$lib/qca-qt5" QT_PLUGIN_PATH="$lib/qt5/plugins")
+"${sandbox[@]}" QT_QPA_PLATFORM=offscreen dbus-run-session -- "$root/session" /bin/sh -ec '
+    "$1"
+    trap "dbus-send --session --print-reply --dest=org.kde.kwalletd5 /MainApplication org.qtproject.Qt.QCoreApplication.quit" EXIT
+    for i in $(seq 1 30); do
+        dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.ListNames | grep -q org.freedesktop.secrets && break
+        sleep 0.1
+    done
+    printf fixture-value | secret-tool store --label=Test service gh:github.com username fixture
+    test "$(secret-tool lookup service gh:github.com username fixture)" = fixture-value
+' sh "$init"
+test -s "$root/.local/share/kwalletd/kdewallet.kwl"
+cat > "$root/gh" <<'MOCK'
+#!/bin/sh
+set -e
+# Use the installed gh for the credential lookup. Only simulate network results.
+test "$("$REAL_GH" auth token --hostname github.com --user fixture)" = fixture-value
+case "$*" in
+    "auth status "*|"auth setup-git "*) ;;
+    "api user "*) echo fixture ;;
+    "api user/emails "*) echo fixture@example.test ;;
+    *) exit 1 ;;
+esac
+MOCK
+chmod +x "$root/gh"
+cat > "$root/test.js" <<'MOCK'
+import { mock } from 'bun:test';
+import * as commands from 'node:child_process';
+const run = commands.spawnSync;
+mock.module('node:child_process', () => ({
+  ...commands,
+  spawnSync(file, args, options) {
+    if (file !== '/usr/bin/su') return run(file, args, options);
+    if (process.env.PENDING) throw new Error('Pending PAM login should not need su');
+    return run(process.env.HOME + '/session', ['/bin/sh', '-c', args[3], ...args.slice(6)], options);
+  }
+}));
+const config = await import(process.env.CONFIG);
+mock.module(process.env.CONFIG, () => ({
+  ...config, configurePam: () => true, suReady: () => true, initScripts: [process.env.INIT]
+}));
+Object.defineProperty(process.stdin, 'isTTY', { value: true });
+MOCK
+# Match the report with a competing Secret Service. Try both a pending PAM
+# login and a session that requires fresh authentication via the fixture.
+for pending in 1 ''; do
+    "${sandbox[@]}" CONFIG="$PWD/src/kwallet-config.js" INIT="$init" PENDING="$pending" \
+        PYTHONPATH="${PYTHONPATH:-}" dbus-run-session -- "/usr/bin/python3" \
+        experiments/issue-39-secret-service.py ${pending:+"$root/session"} "$(command -v bun)" \
+        --preload "$root/test.js" src/cli.js --repair --verbose
+    test "$(git config --file "$root/.gitconfig" user.email)" = fixture@example.test
+    rm "$root/.gitconfig"
+done
+
+# An early D-Bus activation can also leave a locked kwalletd5 blocking
+# the pending PAM instance from registering on the same bus.
+"${sandbox[@]}" CONFIG="$PWD/src/kwallet-config.js" INIT="$init" PENDING=1 \
+    QT_QPA_PLATFORM=offscreen dbus-run-session -- "$root/session" /bin/sh -ec '
+    env -u PAM_KWALLET5_LOGIN kwalletd5 &
+    pid=$!
+    trap "dbus-send --session --print-reply --dest=org.kde.kwalletd5 /MainApplication org.qtproject.Qt.QCoreApplication.quit" EXIT
+    for i in $(seq 1 30); do
+        dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.ListNames | grep -q org.freedesktop.secrets && break
+        sleep 0.1
+    done
+    dbus-send --session --print-reply --dest=org.kde.kwalletd5 /modules/kwalletd5 org.kde.KWallet.isOpen string:kdewallet | grep -q "boolean false"
+    bun --preload "$HOME/test.js" src/cli.js --repair --verbose
+    kill -0 "$pid"
+'
+test "$(git config --file "$root/.gitconfig" user.email)" = fixture@example.test
