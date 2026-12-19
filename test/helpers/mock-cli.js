@@ -53,7 +53,9 @@ case "$name:$1:$2" in
         { echo "failed to set up git credential helper: failed to run git: error: could not write config file: \${MOCK_GIT_BUSY_MESSAGE:-Device or resource busy}" >&2; exit 1; }
     fi ;;
   gh:api:user)
-    if [ -e "$MOCK_LOGIN" ]; then echo new-account; else echo old-account; fi ;;
+    if [ "$4" = '{login, id, email}' ]; then
+      printf '%s\\n' "$MOCK_PROFILE"
+    elif [ -e "$MOCK_LOGIN" ]; then echo new-account; else echo "\${MOCK_USERNAME:-old-account}"; fi ;;
   gh:api:user/emails)
     if [ "$MOCK_SCENARIO" = healthy ]; then
       echo old@example.test

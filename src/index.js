@@ -355,6 +355,7 @@ export async function getGitHubUsername(options = {}) {
   }
 
   const username = result.stdout;
+  if (!username || /[\s@<>\x00-\x1f]/.test(username)) throw new Error('GitHub returned an invalid username.');
   log.debug(() => `GitHub username: ${username}`);
 
   return username;
@@ -429,6 +430,49 @@ export async function getGitHubEmail(options = {}) {
   return email;
 }
 
+// A keyring unlock does not grant additional OAuth scopes. Use only data
+// returned for the same authenticated account, never an old local Git value.
+async function keyringCommitEmail(username, options) {
+  const { hostname, ghEnv } = options;
+  const log = createDefaultLogger(options);
+  const profile = await queryGitHub('user', '{login, id, email}', hostname, ghEnv);
+  if (profile.exitCode !== 0) throw new Error(`Could not read the authenticated GitHub profile: ${profile.stderr}`);
+  let user;
+  try {
+    user = JSON.parse(profile.stdout);
+  } catch {
+    throw new Error('GitHub returned an invalid account profile.');
+  }
+  if (user?.login !== username) throw new Error('GitHub account changed during email lookup. Please retry.');
+  if (typeof user.email === 'string' && /^[^\s@<>\x00-\x1f]+@[^\s@<>\x00-\x1f]+$/.test(user.email)) {
+    log(() => 'Primary email access is restricted. Using the GitHub profile email for commits.');
+    return user.email;
+  }
+  if (hostname?.toLowerCase() === 'github.com' && Number.isSafeInteger(user.id) && user.id > 0) {
+    log(() => 'Primary email access is restricted. Using the GitHub noreply address for commits.');
+    return `${user.id}+${username}@users.noreply.github.com`;
+  }
+  throw new Error(`No usable commit email for ${username} on ${hostname}. Grant user:email access or set a public profile email. Saved credentials were left intact.`);
+}
+
+// Keep a partial result for verification when only the email is unavailable.
+async function lookupGitHubIdentity(options) {
+  const [username, email] = await Promise.allSettled([
+    getGitHubUsername(options),
+    getGitHubEmail(options)
+  ]);
+  if (username.status === 'rejected') throw username.reason;
+  const login = username.value;
+  if (options.expectedLogin && login.toLowerCase() !== options.expectedLogin.toLowerCase()) {
+    throw new Error('The saved keyring login does not match the selected GitHub account. Git identity was left unchanged.');
+  }
+  if (email.status === 'fulfilled') return { username: login, email: email.value };
+  if (options.keyring && email.reason instanceof GitHubEmailPermissionError) {
+    return { username: login, email: await keyringCommitEmail(login, options) };
+  }
+  return { username: login, email: null, emailError: email.reason };
+}
+
 /**
  * Get GitHub user information (username and primary email)
  *
@@ -439,14 +483,9 @@ export async function getGitHubEmail(options = {}) {
  * @returns {Promise<{username: string, email: string}>} User information
  */
 export async function getGitHubUserInfo(options = {}) {
-  const [username, email] = await Promise.allSettled([
-    getGitHubUsername(options),
-    getGitHubEmail(options)
-  ]);
-
-  if (username.status === 'rejected') throw username.reason;
-  if (email.status === 'rejected') throw email.reason;
-  return { username: username.value, email: email.value };
+  const identity = await lookupGitHubIdentity(options);
+  if (identity.emailError) throw identity.emailError;
+  return identity;
 }
 
 /**
@@ -791,7 +830,7 @@ export async function setupGitIdentity(options = {}) {
 
   const hostname = options.hostname ?? authOptions?.hostname ?? (authOptions ? defaultAuthOptions.hostname : undefined);
   const log = createDefaultLogger({ verbose, logger });
-  const userInfoOptions = { hostname, verbose, logger, ghEnv: options.ghEnv };
+  const userInfoOptions = { ...options, hostname, verbose, logger };
 
   log(() => '\nFetching GitHub user information...');
 
@@ -814,12 +853,9 @@ export async function setupGitIdentity(options = {}) {
 
     log.debug(() => `Retrying GitHub username and primary email lookup on ${hostname}`);
     // Login can change the active account, so refetch both identity fields.
-    identity = await getGitHubUserInfo(userInfoOptions);
+    identity = await getGitHubUserInfo({ ...userInfoOptions, expectedLogin: undefined });
   }
   const { username, email } = identity;
-  if (options.expectedLogin && username.toLowerCase() !== options.expectedLogin.toLowerCase()) {
-    throw new Error('The saved KWallet login does not match the selected GitHub account. Git identity was left unchanged.');
-  }
   const expected = { 'user.name': username, 'user.email': email };
 
   log(() => `  GitHub user: ${username}`);
@@ -922,7 +958,7 @@ export async function verifyGitIdentity(options = {}) {
  *   matches is null when the GitHub account could not be read
  */
 export async function checkGitIdentity(options = {}) {
-  const { scope = 'global', hostname, verbose = false, logger = console } = options;
+  const { scope = 'global', verbose = false, logger = console } = options;
   const { sources } = await inspectGitIdentity({ verbose, logger });
 
   if (options.githubError) {
@@ -931,13 +967,8 @@ export async function checkGitIdentity(options = {}) {
   let github = null;
   let githubError = null;
   try {
-    const username = await getGitHubUsername({ hostname, verbose, logger });
-    let email = null;
-    try {
-      email = await getGitHubEmail({ hostname, verbose, logger });
-    } catch (error) {
-      githubError = error.message;
-    }
+    const { username, email, emailError } = await lookupGitHubIdentity(options);
+    githubError = emailError?.message ?? null;
     github = { username, email };
   } catch (error) {
     githubError = error.message;
@@ -951,7 +982,8 @@ export async function checkGitIdentity(options = {}) {
   const relevant = github.email === null ? sources.filter((source) => source.key === 'user.name') : sources;
   const result = findGitIdentityMismatches(relevant, github, { scope });
   const missing = github.email === null ? result.missing.filter((key) => key === 'user.name') : result.missing;
-  const matches = result.mismatches.length === 0 && missing.length === 0 && result.overrides.length === 0;
+  const mismatch = result.mismatches.length || missing.length || result.overrides.length;
+  const matches = mismatch ? false : github.email === null ? null : true;
   return { github, githubError, sources, ...result, missing, matches };
 }
 

@@ -171,9 +171,12 @@ const hosts = 'github.com:\n  user: me\n';
 function runWallet(wallet, args = [], env = {}, files = {}) {
   return runCliWithMockAuth(env.SIGNED_OUT ? 'signed-out' : 'healthy', args, {
     entrypoint: ['--preload', preload, cliPath],
+    realGit: args.includes('--verify'),
+    input: args.includes('--with-token') ? 'fixture-token\n' : undefined,
     env: {
       DISPLAY: '', WAYLAND_DISPLAY: '', DBUS_SESSION_BUS_ADDRESS: 'unix:path=<home>/bus',
-      PAM_KWALLET5_LOGIN: '', XDG_RUNTIME_DIR: '<home>/run', XDG_DATA_HOME: '<home>/.local/share', WALLET: wallet, ...env
+      PAM_KWALLET5_LOGIN: '', XDG_RUNTIME_DIR: '<home>/run', XDG_DATA_HOME: '<home>/.local/share',
+      MOCK_USERNAME: 'me', WALLET: wallet, ...env
     },
     files: {
       '.config/gh/hosts.yml': hosts,
@@ -223,7 +226,7 @@ if [ "$2" = status ] && [ ! -e "$HOME/timed-out" ]; then
   exec sleep 2
 fi
 echo "gh $*" >> "$MOCK_CALLS"
-if [ "$1" = api ]; then echo fixture; fi
+if [ "$1" = api ]; then echo me; fi
 `, { mode: 0o755 });
       }
       writeFileSync(join(bin, 'dbus-send'), dbus, { mode: 0o755 });
@@ -312,6 +315,77 @@ if (process.platform === 'linux' && process.versions.bun) {
     assert.equal(status, 0, stderr);
     assert.equal(loginCalls(calls).length, 1);
     assert.ok(!calls.some((s) => /busctl |dbus-run-session|\.Unlock/.test(s)));
+  });
+
+  test('restricted email scope preserves a saved login after unlock and on subsequent runs', () => {
+    const env = { MOCK_SCENARIO: 'missing-scope', MOCK_PROFILE: '{"login":"me","id":123,"email":null}' };
+    for (const [wallet, args, files] of [
+      ['gnome', ['--verbose'], {}], ['gnome', [], { open: '' }],
+      ['locked', ['--repair'], {}], ['open', ['--no-auto-login'], {}], ['open', ['--dry-run'], {}]
+    ]) {
+      const { calls, stdout, stderr, status, inspected } = runWallet(wallet, args, env, files);
+      assert.equal(status, 0, stdout + stderr);
+      assert.ok(stdout.includes('123+me@users.noreply.github.com'));
+      assert.ok(!/HTTP 404|Stack trace|auth refresh|Warning:/.test(stdout + stderr));
+      assert.deepEqual(loginCalls(calls), []);
+      assert.equal(inspected[0], hosts);
+      assert.deepEqual(configCalls(calls), args.includes('--dry-run') ? [] : [
+        'git config --global --replace-all user.name me',
+        'git config --global --replace-all user.email 123+me@users.noreply.github.com'
+      ]);
+    }
+  });
+
+  test('a usable profile email takes priority over noreply, including on enterprise hosts', () => {
+    const { status, stderr, calls } = runWallet('open', ['--hostname', 'work.example'], {
+      MOCK_SCENARIO: 'pat-denied', MOCK_PROFILE: '{"login":"me","id":123,"email":"me@example.test"}'
+    }, { '.config/gh/hosts.yml': 'work.example:\n  user: me\n' });
+    assert.equal(status, 0, stderr);
+    assert.ok(configCalls(calls).includes('git config --global --replace-all user.email me@example.test'));
+    assert.ok(calls.filter(s => s.startsWith('gh api ')).every(s => s.endsWith('--hostname work.example')));
+    assert.deepEqual(loginCalls(calls), []);
+  });
+
+  test('verify compares the fallback email and cannot certify a locked or incomplete account', () => {
+    const files = { '.gitconfig': '[user]\nname = me\nemail = 123+me@users.noreply.github.com\n' };
+    for (const [wallet, scenario, id, expected] of [
+      ['open', 'missing-scope', 123, 0], ['open', 'missing-scope', 321, 1],
+      ['open', 'bare-404', 123, 1], ['locked', 'healthy', 123, 1]
+    ]) {
+      const { calls, status, stdout, stderr } = runWallet(wallet, ['--verify'], {
+        MOCK_SCENARIO: scenario, MOCK_PROFILE: JSON.stringify({ login: 'me', id, email: null })
+      }, files);
+      assert.equal(status, expected, stdout + stderr);
+      assert.equal(stdout.includes('Git identity matches'), expected === 0);
+      assert.deepEqual(configCalls(calls), []);
+      assert.deepEqual(loginCalls(calls), []);
+    }
+  });
+
+  test('an explicit replacement token still works on an already unlocked keyring', () => {
+    const { status, stderr, calls } = runWallet('open', ['--with-token'], { MOCK_SCENARIO: 'missing-scope' });
+    assert.equal(status, 0, stderr);
+    assert.equal(loginCalls(calls).length, 1);
+    assert.ok(configCalls(calls).includes('git config --global --replace-all user.name new-account'));
+  });
+
+  test('never replace a saved login or guess an email on unrelated errors or account changes', () => {
+    const profile = '{"login":"me","id":123,"email":null}';
+    for (const [scenario, response, host = 'github.com', username = 'me'] of [
+      ['missing-scope', profile, 'work.example'], ['missing-scope', 'broken'],
+      ['missing-scope', '{"login":"me","id":0}'], ['missing-scope', '{"login":"other","id":123}'],
+      ['healthy', profile, 'github.com', 'other'], ['signed-out', profile],
+      ['bare-404', profile], ['no-primary', profile]
+    ]) {
+      const { status, calls, stdout } = runWallet('open', ['--hostname', host], {
+        MOCK_SCENARIO: scenario, MOCK_PROFILE: response, MOCK_USERNAME: username
+      }, { '.config/gh/hosts.yml': host + ':\n  user: me\n' });
+      assert.equal(status, 1, scenario + stdout);
+      assert.deepEqual(loginCalls(calls), []);
+      assert.deepEqual(configCalls(calls), []);
+      assert.ok(!calls.some(s => s.startsWith('gh auth setup-git')));
+      assert.equal(calls.some(s => s.includes('{login, id, email}')), scenario === 'missing-scope');
+    }
   });
 
   test('a successful process exit without Secret Service registration tries the next daemon', () => {

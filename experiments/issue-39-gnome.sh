@@ -8,7 +8,7 @@ mkdir -p "$root/.config/gh" "$root/.local/share/keyrings" "$root/.local/share/kw
 printf 'github.com:\n  user: fixture\n  users:\n    fixture:\n' > "$root/.config/gh/hosts.yml"
 printf 'http_unix_socket: %s/api.sock\n' "$root" > "$root/.config/gh/config.yml"
 touch "$root/.local/share/kwalletd/kdewallet.kwl"
-env -i HOME="$root" XDG_RUNTIME_DIR="$root" PATH="${PREFIX:-}/usr/bin:$PATH" \
+env -i HOME="$root" XDG_RUNTIME_DIR="$root" PATH="${PREFIX:-}/usr/bin:$PATH" LOGIN_COLLECTION="${LOGIN_COLLECTION:-}" \
   LD_LIBRARY_PATH="${PREFIX:-}/usr/lib/$(cc -dumpmachine)" dbus-run-session -- bash -eu <<'FIXTURE'
 # The real gh talks only to a local fixture over a Unix socket.
 bun experiments/issue-39-api.mjs &
@@ -28,13 +28,16 @@ printf fixture-value | secret-tool store --label="Password for 'fixture' on 'gh:
 test "$(gh auth token --hostname github.com)" = fixture-value
 kill "$daemon"
 wait "$daemon" || true
-# Match the original collection path. There is no separate login collection.
-mv "$HOME/.local/share/keyrings/"{login,Default_keyring}.keyring
-printf Default_keyring > "$HOME/.local/share/keyrings/default"
+# LOGIN_COLLECTION=1 reproduces the later report on the login collection.
+path=/org/freedesktop/secrets/collection/login
+if [[ -z $LOGIN_COLLECTION ]]; then
+    mv "$HOME/.local/share/keyrings/"{login,Default_keyring}.keyring
+    printf Default_keyring > "$HOME/.local/share/keyrings/default"
+    path=/org/freedesktop/secrets/collection/Default_5fkeyring
+fi
 gnome-keyring-daemon --foreground --components=secrets > "$HOME/out" &
 daemon=$!
 wait_for_service
-path=/org/freedesktop/secrets/collection/Default_5fkeyring
 locked() {
     busctl --user get-property org.freedesktop.secrets "$path" org.freedesktop.Secret.Collection Locked
 }
@@ -53,6 +56,7 @@ mock.module(process.env.CONFIG, () => ({ ...config, configurePam: () => false })
 MOCK
 export CONFIG="$PWD/src/kwallet-config.js"
 export DAEMON="$(command -v gnome-keyring-daemon)"
+touch "$HOME/limited"
 for mode in interrupt wrong normal; do
     MODE="$mode" expect <<'TCL'
 spawn bun --preload $env(HOME)/test.js src/cli.js --verbose
@@ -79,6 +83,13 @@ TCL
     fi
 done
 test "$(locked)" = 'b false'
+test "$(git config --file "$HOME/.gitconfig" user.email)" = 123+fixture@users.noreply.github.com
+# Repeat with the already unlocked collection and the same limited scopes.
+bun --preload "$HOME/test.js" src/cli.js --verbose
+bun --preload "$HOME/test.js" src/cli.js --verify
+test "$(gh auth token --hostname github.com)" = fixture-value
+rm "$HOME/limited"
+bun --preload "$HOME/test.js" src/cli.js --repair
 test "$(git config --file "$HOME/.gitconfig" user.email)" = fixture@example.test
 # A separate process on the original bus, with no inherited token or wrapper.
 bun -e 'import { execFileSync } from "node:child_process"; execFileSync("gh", ["auth", "status"], { stdio: "inherit", timeout: 5000 })'

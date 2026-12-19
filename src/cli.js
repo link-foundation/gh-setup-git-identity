@@ -159,7 +159,7 @@ const config = makeConfig({
       .example('$0 --refresh', 'Same as --repair')
       .example('$0 --reset', 'Log out and remove the git identity and gh credential helper')
       .example('$0 --reset --dry-run', 'Show what --reset would remove')
-      .example('$0 --no-auto-login', 'Require an existing login with email access')
+      .example('$0 --no-auto-login', 'Require an existing login')
       .help('h')
       .alias('h', 'help')
       .version(version)
@@ -173,7 +173,8 @@ const config = makeConfig({
  * @param {boolean} verbose - Enable verbose logging
  * @returns {Promise<boolean>} True if the git identity matches the GitHub account
  */
-async function runVerify(scope, hostname, verbose, githubError) {
+async function runVerify(scope, hostname, verbose, keyring) {
+  let githubError = keyring?.error;
   const scopeFlag = scope === 'local' ? '--local' : '--global';
 
   console.log('Verifying git identity configuration...');
@@ -186,7 +187,9 @@ async function runVerify(scope, hostname, verbose, githubError) {
   } else {
     console.log(`   $ gh auth status --hostname ${hostname} --active`);
     try {
-      await isGhAuthenticated({ hostname, verbose, showStatus: true });
+      if (!await isGhAuthenticated({ hostname, verbose, showStatus: true })) {
+        githubError = 'Could not confirm GitHub CLI authentication.';
+      }
     } catch (error) {
       githubError = error.message;
     }
@@ -194,7 +197,10 @@ async function runVerify(scope, hostname, verbose, githubError) {
   console.log('');
 
   const identity = await verifyGitIdentity({ scope, verbose });
-  const check = await checkGitIdentity({ scope, hostname, verbose, githubError });
+  const check = await checkGitIdentity({
+    scope, hostname, verbose, githubError,
+    keyring: Boolean(keyring), expectedLogin: keyring?.expectedLogin
+  });
   const origin = (key) => {
     const source = check.sources.filter((item) => item.key === key && item.scope === scope && item.active).at(-1);
     return source ? `   (from ${source.path || source.origin})` : null;
@@ -225,9 +231,10 @@ async function runVerify(scope, hostname, verbose, githubError) {
     const isSet = Boolean(identity.username && identity.email);
     console.log('');
     console.log(isSet
-      ? 'Verification complete (git identity is set, but could not be compared with GitHub).'
+      ? 'Verification incomplete (git identity is set, but could not be compared with GitHub).'
       : 'Verification failed: git identity is not set.');
-    return isSet;
+    // Keep the offline configuration check for non-keyring invocations.
+    return isSet && !keyring;
   }
 
   const expected = { 'user.name': check.github.username, 'user.email': check.github.email };
@@ -243,6 +250,10 @@ async function runVerify(scope, hostname, verbose, githubError) {
   }
 
   console.log('');
+  if (check.matches === null) {
+    console.log('Verification incomplete. Could not compare the Git email with GitHub.');
+    return false;
+  }
   if (check.matches) {
     console.log('Verification complete! Git identity matches the GitHub account.');
     return true;
@@ -305,7 +316,7 @@ async function main() {
 
     // Handle --verify mode
     if (config.verify) {
-      const verified = await runVerify(scope, config.hostname, config.verbose, keyring?.error);
+      const verified = await runVerify(scope, config.hostname, config.verbose, keyring);
       process.exit(verified ? 0 : 1);
     }
 
@@ -346,8 +357,11 @@ async function main() {
       verbose: config.verbose
     };
 
+    // An explicit replacement token can still be used with an already
+    // accessible keyring. Never replace a recovered or temporary login.
+    const replaceToken = config.withToken && !skipAutoLogin && keyring?.available && !keyring.repaired && !keyring.privateBus;
     if (!authenticated) {
-      if (keyring && (!keyring.available || keyring.repaired || keyring.privateBus)) {
+      if (keyring && !replaceToken && (!keyring.available || keyring.repaired || keyring.privateBus || keyring.expectedLogin)) {
         throw new Error('Could not confirm keyring access. Check D-Bus and KWallet before retrying. Saved GitHub credentials were left intact.');
       }
       if (skipAutoLogin) {
@@ -415,9 +429,10 @@ async function main() {
     const result = await setupGitIdentity({
       ...options,
       ghEnv: keyring?.ghEnv,
-      expectedLogin: keyring?.expectedLogin,
-      // Never replace a recovered login on a temporary bus or via a native lookup.
-      authOptions: authenticated && !skipAutoLogin && !keyring?.repaired && !keyring?.privateBus ? authOptions : undefined
+      expectedLogin: authenticated ? keyring?.expectedLogin : undefined,
+      // Protect the saved login on subsequent runs too, after it is unlocked.
+      keyring: authenticated && Boolean(keyring) && !replaceToken,
+      authOptions: authenticated && !skipAutoLogin && (!keyring || replaceToken) ? authOptions : undefined
     });
 
     if (!options.dryRun) {

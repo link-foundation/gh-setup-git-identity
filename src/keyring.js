@@ -399,12 +399,12 @@ export async function prepareKeyring(config) {
   const checkLogin = state.gnome && !privateBus && (state.status === 'locked' || (wallet && !readOnly));
   const gnomeLogin = checkLogin ? hasGitHubLogin(state, hostname, account) : undefined;
   if (state.status === 'unlocked' && !(privateBus && state.otherProvider) && gnomeLogin !== false) {
-    return { available: true, privateBus };
+    return { available: true, privateBus, expectedLogin: account };
   }
   if (state.otherProvider) {
     if (gnomeLogin && state.status === 'locked') {
       console.log('The selected GitHub login is in the locked GNOME Keyring on this session bus.');
-      if (!readOnly) return unlockGnome(state, config);
+      if (!readOnly) return { ...unlockGnome(state, config), expectedLogin: account };
     }
     if (gnomeLogin === false) {
       console.log('No matching GitHub login found in the GNOME collection used by gh.');
@@ -421,8 +421,12 @@ export async function prepareKeyring(config) {
     }
     return { available: false, error: `Secret Service: ${state.status}. Unlock your active keyring and retry. KWallet was left unchanged.` };
   }
-  if (!wallet && !state.running && !privateBus) return;
-  if (state.inconclusive && !privateBus) return { available: null };
+  if (!wallet && !state.running && !privateBus) {
+    // gh may activate a provider itself. Keep a configured account protected
+    // even when we have no KWallet to repair.
+    return account ? { available: null, expectedLogin: account } : undefined;
+  }
+  if (state.inconclusive && !privateBus) return { available: null, expectedLogin: account };
   if (!readOnly) {
     // A daemon started before PAM can block the login instance from
     // registering. Route the one-shot init to a fresh bus before using it,
@@ -478,8 +482,8 @@ export async function prepareKeyring(config) {
     }
     console.log(`KWallet after automatic setup: ${state.status}.`);
   }
-  if (state.status === 'unlocked' && !state.otherProvider) return { available: true, repaired: true, privateBus };
-  if (state.inconclusive && !privateBus) return { available: null };
+  if (state.status === 'unlocked' && !state.otherProvider) return { available: true, repaired: true, privateBus, expectedLogin: account };
+  if (state.inconclusive && !privateBus) return { available: null, expectedLogin: account };
   const hint = readOnly
     ? 'Automatic keyring configuration and unlock skipped.'
     : 'Start a password login session with KWallet PAM enabled or unlock the wallet in your desktop session, then retry.';
