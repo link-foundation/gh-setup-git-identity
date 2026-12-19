@@ -31,6 +31,14 @@ test('enabling the API preserves unrelated keys, sections and comments', () => {
   assert.equal(enableSecretService(''), '[org.freedesktop.secrets]\napiEnabled=true\n');
 });
 
+test('enable disabled daemons even when the Secret Service API is already enabled', () => {
+  const text = '[Wallet]\nEnabled=false\n[KSecretD]\nEnabled = no\n[Other]\nEnabled=false\n';
+  const enabled = enableSecretService(text);
+  assert.equal(enabled, '[Wallet]\nEnabled=true\n[KSecretD]\nEnabled=true\n[Other]\nEnabled=false\n[org.freedesktop.secrets]\napiEnabled=true\n');
+  assert.equal(enableSecretService(enabled), enabled);
+  assert.equal(enableSecretService(text + '[org.freedesktop.secrets]\napiEnabled=true\n'), enabled);
+});
+
 test('PAM rules are idempotent and only missing flags are added', () => {
   const rules = 'auth optional pam_kwallet6.so\n-session optional pam_kwallet6.so auto_start force_run';
   assert.deepEqual(pamEdits(rules, 'pam_kwallet6.so'), []);
@@ -167,10 +175,13 @@ else
 fi
 exec "$@"
 `, { mode: 0o755 });
-      writeFileSync(join(bin, 'ksecretd'), `#!/bin/sh
-echo "ksecretd $QT_QPA_PLATFORM" >> "$MOCK_CALLS"
+      for (const daemon of ['ksecretd', 'kwalletd6', 'kwalletd5']) {
+        writeFileSync(join(bin, daemon), `#!/bin/sh
+echo "${daemon} $QT_QPA_PLATFORM" >> "$MOCK_CALLS"
+if [ -n "$ONLY_DAEMON" ] && [ "$ONLY_DAEMON" != "${daemon}" ]; then exit 0; fi
 touch "$HOME/started"
 `, { mode: 0o755 });
+      }
       writeFileSync(join(home, 'pam_kwallet_init'), `#!/bin/sh
 echo "pam_kwallet_init $QT_QPA_PLATFORM" >> "$MOCK_CALLS"
 [ "$PAM_KWALLET5_LOGIN" != stale ] || exit 1
@@ -185,6 +196,17 @@ touch "$HOME/open"
 }
 
 if (process.platform === 'linux' && process.versions.bun) {
+  test('a successful process exit without Secret Service registration tries the next daemon', () => {
+    const { status, stderr, stdout, calls, inspected } = runWallet('conflict', ['--verbose'],
+      { ONLY_DAEMON: 'kwalletd5' }, { '.config/kwalletrc': '[Wallet]\nEnabled=false\n' });
+    assert.equal(status, 0, stdout + stderr);
+    assert.ok(inspected[4].includes('[Wallet]\nEnabled=true'));
+    assert.ok(stdout.includes('ksecretd did not register the Secret Service (exit 0)'));
+    assert.ok(!stdout.includes('Started ksecretd') && stdout.includes('Started kwalletd5'));
+    assert.deepEqual(calls.filter((s) => s.endsWith(' offscreen')), ['ksecretd offscreen', 'kwalletd6 offscreen', 'kwalletd5 offscreen']);
+    assert.deepEqual(loginCalls(calls), []);
+  });
+
   test('a locked Secret Service without a KDE owner uses the saved KWallet on a private bus', () => {
     for (const args of [[], ['--repair']]) {
       const { calls, status, inspected, stdout, stderr } = runWallet('conflict', [...args, '--verbose']);

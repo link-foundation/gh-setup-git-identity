@@ -80,28 +80,36 @@ function runOnPrivateBus(mode = 'wallet') {
   process.exit(child.status ?? 1);
 }
 
-async function startDaemon() {
+async function startDaemon(state, verbose) {
   for (const name of ['ksecretd', 'kwalletd6', 'kwalletd5']) {
     const child = spawn(name, [], { stdio: 'ignore', detached: true });
     const started = await new Promise((resolve) => {
       child.once('error', () => resolve(false));
       child.once('spawn', () => resolve(true));
     });
-    if (started) {
-      child.unref();
+    if (!started) continue;
+    child.unref();
+    state = await waitForService(child);
+    if (state.owner && !state.otherProvider) {
       console.log(`Started ${name} with QT_QPA_PLATFORM=offscreen`);
-      return;
+      return state;
     }
+    if (verbose) {
+      const outcome = child.signalCode || (child.exitCode === null ? 'still running' : `exit ${child.exitCode}`);
+      console.log(`${name} did not register the Secret Service (${outcome}).`);
+    }
+    if (state.owner || state.running === undefined) return state;
   }
-  console.warn('Could not start ksecretd, kwalletd6 or kwalletd5.');
+  console.warn('No KWallet daemon registered the Secret Service. Check that ksecretd, kwalletd6 or kwalletd5 is installed with Secret Service support.');
+  return state;
 }
 
-async function waitForService() {
+async function waitForService(child) {
   let state;
   for (let i = 0; i < 10; i++) {
     await delay(150);
     state = inspectWallet();
-    if (state.owner || state.running === undefined) break;
+    if (state.owner || state.running === undefined || child?.exitCode != null || child?.signalCode) break;
   }
   return state;
 }
@@ -138,7 +146,7 @@ async function unlockCollection({ owner, collection, daemon }) {
   return inspectWallet();
 }
 
-export async function unlock(state, useSu = false) {
+export async function unlock(state, useSu = false, verbose = false) {
   process.env.QT_QPA_PLATFORM = 'offscreen';
   // A PAM-started daemon is already waiting for its environment. Give it
   // priority over a new instance, which would have no login password.
@@ -152,8 +160,7 @@ export async function unlock(state, useSu = false) {
     state = result.status === 0 ? await waitForService() : inspectWallet();
   }
   if (!useSu && state.running === false && !state.owner) {
-    await startDaemon();
-    state = await waitForService();
+    state = await startDaemon(state, verbose);
   }
   if (state.status === 'locked' && !state.otherProvider) {
     state = await unlockCollection(state);
@@ -224,7 +231,7 @@ export async function prepareKeyring(config) {
       configurePam();
     }
     const emptyBus = privateBus && state.running === false && !state.owner;
-    state = await unlock(state, freshLogin && emptyBus && canUseSu());
+    state = await unlock(state, freshLogin && emptyBus && canUseSu(), verbose);
     if (emptyBus && state.owner && !state.otherProvider) {
       // kwalletd5 can outlive dbus-run-session. Quit only the unique owner
       // that appeared on our previously empty private bus during unlock.
