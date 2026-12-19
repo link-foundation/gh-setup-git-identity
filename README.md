@@ -105,7 +105,7 @@ Git Identity Options:
   --repair, --refresh  Repair git identity without triggering login (requires existing auth)
   --reset              Reset to clean defaults: log out locally, remove gh credential helper and git identity
   --no-auto-login      Disable automatic login and re-login
-  --no-keyring-fix     Disable automatic headless KWallet configuration and unlock
+  --no-keyring-fix     Disable automatic headless keyring configuration and unlock
   --configure-kwallet-pam  Only configure system PAM rules for KWallet
   --verbose, -v        Enable verbose output
 
@@ -320,9 +320,13 @@ gh-setup-git-identity --no-auto-login
 
 Use `--dry-run` to preview identity changes with an existing login. It skips login and Git configuration writes.
 
-### Headless Linux and KWallet
+### Headless Linux, KWallet and GNOME Keyring
 
-On SSH and TTY sessions without X11 or Wayland, the CLI checks the selected host in `gh/hosts.yml` before invoking `gh`. An active inline token or a matching environment token bypasses the check. For a keyring login it uses `dbus-send` to check the session bus, Secret Service owner and default collection lock. Run `gh-setup-git-identity --verify --verbose` for diagnostics. Verification and dry runs leave KWallet and PAM unchanged.
+On SSH and TTY sessions without X11 or Wayland, the CLI checks the selected host in `gh/hosts.yml` before invoking `gh`. An active inline token or a matching environment token bypasses the check. For a keyring login it uses `dbus-send` to check the session bus, Secret Service owner and collection lock. Like `gh`, it prefers the login collection and otherwise uses the default alias. Run `gh-setup-git-identity --verify --verbose` for diagnostics. Verification and dry runs leave the keyrings, shell profiles and PAM unchanged.
+
+If GNOME Keyring owns the Secret Service, the CLI uses `busctl` to look for matching GitHub account or host metadata. A match in a locked collection triggers an unlock on the current bus, even when a KWallet file also exists. If a password is needed, the CLI verifies the running `/usr/bin/gnome-keyring-daemon`, prompts once via `systemd-ask-password` and uses an encrypted `libsecret` session to unlock that specific collection. It rechecks the owner and lock before running `gh`. The unlocked collection remains available to subsequent `gh auth status` commands in the same session.
+
+#### KWallet configuration
 
 When KWallet is locked or unavailable, setup and `--repair` enable the Secret Service API in `~/.config/kwalletrc`. They also re-enable the daemon if `[Wallet]` or `[KSecretD]` has `Enabled=false`. These settings persist for desktop sessions too. The CLI adds a headless-only Qt and PAM initialization block to `~/.profile` and `~/.bashrc`.
 
@@ -335,13 +339,17 @@ sudo -v && gh-setup-git-identity --configure-kwallet-pam
 gh-setup-git-identity
 ```
 
-For the current session, the CLI first tries to finish a pending PAM login with `pam_kwallet_init`. If the shell dropped `PAM_KWALLET5_LOGIN`, the CLI looks for the user's `kwallet5.socket` in the private runtime directory. A pending login with a matching password can unlock KWallet without another prompt.
+#### Unlocking KWallet in the current session
+
+The CLI first tries to finish a pending PAM login with `pam_kwallet_init`. If the shell dropped `PAM_KWALLET5_LOGIN`, the CLI looks for the user's `kwallet5.socket` in the private runtime directory. A pending login with a matching password can unlock KWallet without another prompt.
 
 The CLI starts a missing daemon with `QT_QPA_PLATFORM=offscreen` and checks D-Bus at increasing intervals during startup. If a candidate exits without registering, the CLI tries the next installed daemon. When another locked provider owns the bus name, the CLI can reuse an open KWallet or run KWallet on a private bus with `dbus-run-session`. The original service stays running. An early daemon blocking a pending PAM login also triggers a private bus.
 
-If the wallet still needs a password, the CLI tries one fresh PAM session on a terminal. A configured `su` prompts for the current user's Linux password. When permission to configure `su` is unavailable, the KWallet PAM module can prompt for the wallet password directly. This fallback runs as the current user with a temporary PAM configuration and socket. It requires `/usr/bin/python3`, Linux-PAM with `pam_start_confdir`, `libpam_misc`, the KWallet PAM module and `pam_kwallet_init`. PAM handles password input. The CLI skips interactive recovery with `--with-token` or without a terminal.
+If the wallet still needs a password, the CLI tries one fresh PAM session on a terminal. A configured `su` prompts for the current user's Linux password. When permission to configure `su` is unavailable, the KWallet PAM module can prompt for the wallet password directly. This fallback runs under Bun as the current user with a temporary PAM configuration and socket. It requires Linux-PAM with `pam_start_confdir`, `libpam_misc`, the KWallet PAM module and `pam_kwallet_init`. PAM handles password input. The CLI skips interactive recovery with `--with-token` or without a terminal. Ctrl+C cancels the prompt and exits with status 130.
 
-If PAM opens `kdewallet` but KWallet cannot provide `org.freedesktop.secrets`, the CLI uses `kwallet-query` to read the standard GitHub CLI entry for the selected host and account. This requires the native KWallet D-Bus API and the KDE `kwallet-query` utility. Only the `gh` commands launched for this run receive the credential through `GH_TOKEN` or `GH_ENTERPRISE_TOKEN`. The CLI leaves your shell environment and stored login unchanged. Subsequent standalone `gh` commands still need a working Secret Service.
+On an empty session bus, the CLI keeps the PAM-started Secret Service available for subsequent `gh` commands. It can stop a locked daemon it just started to let PAM take its place, after verifying the owner's process ID and native lock.
+
+If PAM opens `kdewallet` but KWallet cannot provide `org.freedesktop.secrets`, the CLI uses `kwallet-query` to read the selected account's entry, then tries the host's active entry if needed. It checks the account returned by GitHub against the configured name before writing Git settings. Only the `gh` commands launched for this run receive the credential through `GH_TOKEN` or `GH_ENTERPRISE_TOKEN`. The CLI leaves your shell environment and stored login unchanged. When the CLI reports temporary access through a private bus or native KWallet, standalone `gh` still needs an unlocked Secret Service on the original bus.
 
 Run `gh-setup-git-identity --verbose` to see daemon launch errors, startup times, D-Bus owners and the native wallet lock state after PAM. If you see `kdewallet open` followed by a lookup failure, check that `kwallet-query` is installed and that the selected login was saved in KWallet. A wallet file alone cannot tell you which provider holds the login. Verification, dry runs and opt-outs skip the native credential lookup.
 
@@ -543,7 +551,7 @@ For a detailed case study of this issue, see [docs/case-studies/issue-26/](./doc
 - `GH_SETUP_GIT_IDENTITY_GLOBAL` - Set global config (default: `true`)
 - `GH_SETUP_GIT_IDENTITY_LOCAL` - Set local config (default: `false`)
 - `GH_SETUP_GIT_IDENTITY_DRY_RUN` - Enable dry run mode (default: `false`)
-- `GH_SETUP_GIT_IDENTITY_NO_KEYRING_FIX` - Disable automatic KWallet setup and unlock (default: `false`)
+- `GH_SETUP_GIT_IDENTITY_NO_KEYRING_FIX` - Disable automatic headless keyring setup and unlock (default: `false`)
 - `GH_SETUP_GIT_IDENTITY_VERBOSE` - Enable verbose output (default: `false`)
 
 #### GitHub Authentication Options
@@ -574,11 +582,12 @@ gh-setup-git-identity/
 │   ├── index.js          # Core library
 │   ├── keyring.js        # Headless Secret Service checks and unlock
 │   ├── kwallet-config.js # User and PAM configuration
-│   ├── kwallet-pam.py    # One-time, unprivileged KWallet PAM session
+│   ├── gnome-keyring.mjs # Unlock a specific GNOME Keyring collection
+│   ├── kwallet-pam.mjs   # One-time, unprivileged KWallet PAM session
 │   └── cli.js            # CLI interface
 ├── test/
 │   ├── index.test.js     # Library tests
-│   ├── keyring.test.js   # Headless KWallet regression tests
+│   ├── keyring.test.js   # Headless keyring regression tests
 │   ├── cli.test.js       # CLI tests
 │   ├── identity.test.js  # Identity mismatch, verify and reset tests
 │   └── helpers/          # Mock gh/git runner
