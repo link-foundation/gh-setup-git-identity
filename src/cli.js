@@ -312,7 +312,7 @@ async function main() {
       process.exit(reset ? 0 : 1);
     }
 
-    const statusOptions = { hostname: config.hostname, verbose: config.verbose };
+    const statusOptions = { hostname: config.hostname, verbose: config.verbose, ghEnv: keyring?.ghEnv };
     let authenticated;
     try {
       authenticated = await isGhAuthenticated(statusOptions);
@@ -324,6 +324,7 @@ async function main() {
       if (retry?.error) throw new Error(retry.error);
       if (!retry?.repaired) throw error;
       keyring = retry;
+      statusOptions.ghEnv = retry.ghEnv;
       authenticated = await isGhAuthenticated(statusOptions);
     }
     const skipAutoLogin = config.repair || !config.autoLogin || config.dryRun;
@@ -407,12 +408,13 @@ async function main() {
 
     const result = await setupGitIdentity({
       ...options,
-      // A first-time login already used this invocation's one login attempt.
-      authOptions: authenticated && !skipAutoLogin ? authOptions : undefined
+      ghEnv: keyring?.ghEnv,
+      // Never replace a recovered login on a temporary bus or via a native lookup.
+      authOptions: authenticated && !skipAutoLogin && !keyring?.repaired && !keyring?.privateBus ? authOptions : undefined
     });
 
     if (!options.dryRun) {
-      const setupGitSuccess = await runGhAuthSetupGit(options);
+      const setupGitSuccess = await runGhAuthSetupGit({ ...options, ghEnv: keyring?.ghEnv });
       if (!setupGitSuccess) {
         console.log('');
         console.log('Warning: Failed to setup git credential helper. You may need to run manually:');

@@ -33,15 +33,21 @@ sandbox=(env -i HOME="$root" REAL_GH="$(command -v gh)" PATH="$root:$prefix/usr/
         dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.ListNames | grep -q org.freedesktop.secrets && break
         sleep 0.1
     done
-    printf fixture-value | secret-tool store --label=Test service gh:github.com username fixture
+    printf fixture-value | secret-tool store --label="$2" service gh:github.com username fixture
     test "$(secret-tool lookup service gh:github.com username fixture)" = fixture-value
-' sh "$init"
+' sh "$init" "Password for 'fixture' on 'gh:github.com'"
 test -s "$root/.local/share/kwalletd/kdewallet.kwl"
 cat > "$root/gh" <<'MOCK'
 #!/bin/sh
 set -e
 # Use the installed gh for the credential lookup. Only simulate network results.
-test "$("$REAL_GH" auth token --hostname github.com --user fixture)" = fixture-value
+if [ -n "${NATIVE_ONLY:-}" ]; then
+    # --user explicitly bypasses environment tokens in gh.
+    test "$("$REAL_GH" auth token --hostname github.com)" = fixture-value
+else
+    test -z "${GH_TOKEN:-}"
+    test "$("$REAL_GH" auth token --hostname github.com --user fixture)" = fixture-value
+fi
 case "$*" in
     "auth status "*|"auth setup-git "*) ;;
     "api user "*) echo fixture ;;
@@ -98,12 +104,22 @@ done
 cat > "$root/daemon" <<EOF
 #!/bin/sh
 export LD_LIBRARY_PATH="$lib"
+if [ -f "$root/slow" ]; then sleep 3; fi
 exec "$prefix/usr/bin/kwalletd5" "\$@"
 EOF
 chmod +x "$root/daemon"
-"${sandbox[@]}" CONFIG="$PWD/src/kwallet-config.js" INIT="$init" \
-    MODULE="$module kwalletd=$root/daemon" NO_SUDO=1 PYTHONPATH="${PYTHONPATH:-}" \
-    expect <<'TCL'
+# Reproduce #39 with kwalletd5 alive even after PAM, but no Secret Service
+# registration. A system KConfig setting in this fixture disables only that API.
+mkdir "$root/policy"
+printf '[org.freedesktop.secrets]\napiEnabled[$i]=false\n' > "$root/policy/kwalletrc"
+for mode in normal native slow; do
+    # Delay only the daemon that PAM launches, after the password prompt.
+    if [[ $mode == slow ]]; then touch "$root/slow"; fi
+    policy=()
+    if [[ $mode == native ]]; then policy=(XDG_CONFIG_DIRS="$root/policy" NATIVE_ONLY=1); fi
+    "${sandbox[@]}" CONFIG="$PWD/src/kwallet-config.js" INIT="$init" \
+        "${policy[@]}" MODULE="$module kwalletd=$root/daemon" NO_SUDO=1 PYTHONPATH="${PYTHONPATH:-}" \
+        expect <<'TCL'
 spawn dbus-run-session -- /usr/bin/python3 experiments/issue-39-secret-service.py bun --preload $env(HOME)/test.js src/cli.js --verbose
 expect {
     "Password: " { send "disposable-wallet-fixture\r" }
@@ -113,8 +129,9 @@ expect {
 expect eof
 exit [lindex [wait] 3]
 TCL
-test "$(git config --file "$root/.gitconfig" user.email)" = fixture@example.test
-rm "$root/.gitconfig"
+    test "$(git config --file "$root/.gitconfig" user.email)" = fixture@example.test
+    rm "$root/.gitconfig"
+done
 
 # An early D-Bus activation can also leave a locked kwalletd5 blocking
 # the pending PAM instance from registering on the same bus.
