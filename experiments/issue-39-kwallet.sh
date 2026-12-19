@@ -112,23 +112,34 @@ chmod +x "$root/daemon"
 # registration. A system KConfig setting in this fixture disables only that API.
 mkdir "$root/policy"
 printf '[org.freedesktop.secrets]\napiEnabled[$i]=false\n' > "$root/policy/kwalletrc"
-for mode in normal native slow; do
+for mode in interrupt normal native slow; do
     # Delay only the daemon that PAM launches, after the password prompt.
     if [[ $mode == slow ]]; then touch "$root/slow"; fi
     policy=()
     if [[ $mode == native ]]; then policy=(XDG_CONFIG_DIRS="$root/policy" NATIVE_ONLY=1); fi
     "${sandbox[@]}" CONFIG="$PWD/src/kwallet-config.js" INIT="$init" \
-        "${policy[@]}" MODULE="$module kwalletd=$root/daemon" NO_SUDO=1 NODE_PATH="${NODE_PATH:-}" \
-        expect <<'TCL'
-spawn dbus-run-session -- bun experiments/issue-39-secret-service.mjs bun --preload $env(HOME)/test.js src/cli.js --verbose
+        "${policy[@]}" MODULE="$module kwalletd=$root/daemon" NO_SUDO=1 NODE_PATH="${NODE_PATH:-}" MODE="$mode" \
+        dbus-run-session -- bun experiments/issue-39-secret-service.mjs /usr/bin/expect <<'TCL'
+spawn bun --preload $env(HOME)/test.js src/cli.js --verbose
 expect {
-    "Password: " { send "disposable-wallet-fixture\r" }
+    "Password: " {
+        if {$env(MODE) eq "interrupt"} {
+            send "\003"
+            expect {
+                -re {Traceback|Stack trace|Error:} { exit 1 }
+                eof { exit [expr {[lindex [wait] 3] != 130}] }
+                timeout { exit 1 }
+            }
+        }
+        send "disposable-wallet-fixture\r"
+    }
     timeout { exit 1 }
     eof { exit 1 }
 }
 expect eof
 exit [lindex [wait] 3]
 TCL
+    if [[ $mode == interrupt ]]; then test ! -f "$root/.gitconfig"; continue; fi
     test "$(git config --file "$root/.gitconfig" user.email)" = fixture@example.test
     rm "$root/.gitconfig"
 done

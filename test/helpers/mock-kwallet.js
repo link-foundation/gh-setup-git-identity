@@ -24,8 +24,9 @@ const execute = commands.spawnSync;
 mock.module('node:child_process', () => ({
   ...commands,
   spawnSync(command, args, options) {
-    if (command === '/usr/bin/python3') {
-      appendFileSync(process.env.MOCK_CALLS, `wallet-pam ${args.slice(2).join(' ')}\n`);
+    if (command === process.execPath && args[0].endsWith('/kwallet-pam.mjs')) {
+      appendFileSync(process.env.MOCK_CALLS, `wallet-pam ${args.slice(-2).join(' ')}\n`);
+      if (process.env.PAM_INTERRUPT) return { status: null, signal: 'SIGINT' };
       if (!process.env.MOCK_TTY || !process.env.NO_SUDO || process.env.PAM_DENIED ||
           options.env.PAM_KWALLET5_LOGIN || options.stdio !== 'inherit') return { status: 1 };
       return execute(args.at(-1), [], { ...options, env: { ...options.env, PAM_KWALLET5_LOGIN: 'private' } });

@@ -374,6 +374,15 @@ if (process.platform === 'linux' && process.versions.bun) {
     }
   });
 
+  test('interrupting private PAM exits quietly with 130 and never calls gh', () => {
+    const { status, calls, stdout, stderr } = runWallet('conflict', ['--verbose'],
+      { MOCK_TTY: '1', REQUIRE_PAM: '1', NO_SUDO: '1', PAM_INTERRUPT: '1' });
+    assert.equal(status, 130, stdout + stderr);
+    assert.equal(calls.filter((s) => s.startsWith('wallet-pam ')).length, 1);
+    assert.ok(!calls.some((s) => s.startsWith('gh ')));
+    assert.ok(!/Traceback|Stack trace|Error:|failed/i.test(stderr));
+  });
+
   test('a private PAM login requires a terminal and stops after one failed attempt', () => {
     for (const [args, env, attempts] of [[[], {}, 0], [['--with-token'], { MOCK_TTY: '1' }, 0],
       [[], { MOCK_TTY: '1', PAM_DENIED: '1' }, 1]]) {

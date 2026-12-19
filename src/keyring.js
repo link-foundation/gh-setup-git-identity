@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, readFileSync } from 'node:fs';
-import { homedir, userInfo } from 'node:os';
+import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -118,11 +118,12 @@ function nativeCredential(hostname, account) {
 // Keep the isolated bus alive through status, API calls and Git setup. Never
 // stop or replace a competing provider on the user's session bus.
 function runOnPrivateBus(mode = 'wallet') {
+  process.once('SIGINT', () => process.exit(130));
   const child = spawnSync('dbus-run-session', ['--', process.execPath, ...process.execArgv, ...process.argv.slice(1)], {
     stdio: 'inherit', env: { ...process.env, GH_SETUP_GIT_IDENTITY_TEMPORARY_BUS: mode }
   });
   if (child.error) throw new Error('Cannot start a private KWallet session. Check that dbus-run-session is installed.');
-  process.exit(child.status ?? 1);
+  process.exit(child.signal === 'SIGINT' ? 130 : child.status ?? 1);
 }
 
 async function startDaemon(state, verbose) {
@@ -200,28 +201,52 @@ function pendingLogin() {
   return login;
 }
 
+// The parent owns cleanup even if a terminal signal or the deadline stops a
+// helper inside a blocking native password conversation with echo disabled.
+function terminalLogin(command, args, env, cleanup) {
+  const tty = { stdio: ['inherit', 'pipe', 'ignore'], encoding: 'utf8' };
+  const saved = spawnSync('/usr/bin/stty', ['-g'], tty).stdout?.trim();
+  function restore() {
+    if (saved) spawnSync('/usr/bin/stty', [saved], tty);
+    cleanup?.();
+  }
+  const interrupt = () => {
+    restore();
+    process.exit(130);
+  };
+  process.once('SIGINT', interrupt);
+  process.once('SIGHUP', interrupt);
+  let result;
+  try {
+    result = spawnSync(command, args, { env, stdio: 'inherit', timeout: 60000 });
+  } finally {
+    restore();
+    process.off('SIGINT', interrupt);
+    process.off('SIGHUP', interrupt);
+  }
+  if (result.signal === 'SIGINT' || result.status === 130) process.exit(130);
+  return result.status === 0;
+}
+
 // A session predating PAM setup has no login secret to forward. Prefer the
 // system's su stack. Without permission to configure it, the installed wallet
 // module can still run as the current user in a private PAM transaction.
 function initWithPam(init, login) {
   const env = { ...process.env };
   delete env.PAM_KWALLET5_LOGIN;
-  const options = { env, stdio: 'inherit', timeout: 60000 };
-  let result;
   if (login === 'su') {
     console.log('KWallet needs a fresh password login. su may ask for your Linux login password.');
-    result = spawnSync('/usr/bin/su', [
-      '-s', '/bin/sh', '-c', 'test -n "$PAM_KWALLET5_LOGIN" && exec "$1"', '--', userInfo().username, 'sh', init
-    ], options);
-  } else {
-    console.log('Unlocking KWallet for this run. Enter the wallet password at the PAM prompt.');
-    result = spawnSync('/usr/bin/python3', [
-      '-IS', fileURLToPath(new URL('./kwallet-pam.py', import.meta.url)), login, init
-    ], { ...options, timeout: 70000 }); // Allow PAM time to restore terminal echo after its 60s deadline.
-    if (result.error?.code === 'ENOENT') console.warn('The private PAM session requires /usr/bin/python3.');
+    const user = spawnSync('/usr/bin/id', ['-un'], { encoding: 'utf8' }).stdout?.trim();
+    if (!user) return false;
+    return terminalLogin('/usr/bin/su', [
+      '-s', '/bin/sh', '-c', 'test -n "$PAM_KWALLET5_LOGIN" && exec "$1"', '--', user, 'sh', init
+    ], env);
   }
-  if (result.status !== 0) console.warn('Could not start a KWallet PAM session.');
-  return result.status === 0;
+  console.log('Unlocking KWallet. Enter the wallet password at the PAM prompt.');
+  const directory = mkdtempSync('/tmp/gh-kwallet-');
+  return terminalLogin(process.execPath, [
+    fileURLToPath(new URL('./kwallet-pam.mjs', import.meta.url)), directory, login, init
+  ], env, () => rmSync(directory, { recursive: true, force: true }));
 }
 
 async function unlockCollection({ owner, collection, daemon }) {
@@ -338,16 +363,21 @@ export async function prepareKeyring(config) {
     const emptyBus = privateBus && state.running === false && !state.owner;
     state = await unlock(state, freshLogin && emptyBus && loginMethod(), verbose);
     const owner = state.owner ?? state.nativeOwner;
+    const quit = () => call(owner, '/MainApplication', 'org.qtproject.Qt.QCoreApplication.quit');
     if (emptyBus && owner && !state.otherProvider) {
       // kwalletd5 can outlive dbus-run-session. Quit only the unique owner
       // that appeared on our previously empty private bus during unlock.
-      process.once('exit', () => call(owner, '/MainApplication', 'org.qtproject.Qt.QCoreApplication.quit'));
+      process.once('exit', quit);
     }
     if (verbose) reportWallet(state);
     console.log(`KWallet after automatic setup: ${state.status}.`);
     if (state.nativeLocked === false) return nativeCredential(hostname, account);
     if (!freshLogin && !state.otherProvider && !state.inconclusive && state.status !== 'unlocked' && loginMethod()) {
       // Older kwalletd releases cannot take over an already registered name.
+      if (emptyBus && owner) {
+        process.off('exit', quit);
+        quit();
+      }
       runOnPrivateBus('pam');
     }
   }
