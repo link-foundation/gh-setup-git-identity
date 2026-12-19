@@ -184,6 +184,12 @@ echo "kwallet-query $*" >> "$MOCK_CALLS"
 test -e "$HOME/open" && test "$QT_QPA_PLATFORM" = offscreen || exit 1
 echo 'sensitive-fixture' >&2
 [ -z "$QUERY_FAILURE" ] || exit 4
+if [ "$EMPTY_NAMED" ]; then
+  case "$4" in
+    "Password for 'me'"*) exit 0 ;;
+  esac
+fi
+if [ "$INVALID_OUTPUT" ]; then echo "not a sensitive-fixture credential"; exit 0; fi
 echo sensitive-fixture
 `, { mode: 0o755 });
         writeFileSync(join(bin, 'gh'), `#!/bin/sh
@@ -193,7 +199,9 @@ if [ "$EXPECTED" = enterprise ]; then
 else
   test "$GH_TOKEN" = sensitive-fixture || exit 1
 fi
-if [ "$1" = api ]; then echo fixture; fi
+if [ "$1" = api ]; then
+  if [ "$2" = user ] && [ -z "$MISMATCH" ]; then echo me; else echo fixture; fi
+fi
 `, { mode: 0o755 });
         writeFileSync(join(bin, 'git'), `#!/bin/sh
 echo "git $*" >> "$MOCK_CALLS"
@@ -401,6 +409,20 @@ if (process.platform === 'linux' && process.versions.bun) {
       assert.deepEqual(loginCalls(calls), []);
       assert.deepEqual(inspected.slice(0, 2), [yaml, 'saved wallet']);
       assert.equal(configCalls(calls).length, 2);
+    }
+  });
+
+  test('empty successful kwallet-query output falls back only to the active host slot and checks the account', () => {
+    const yaml = 'github.com:\n  user: me\n  users:\n    me:\n    other:\n';
+    for (const extra of [{}, { INVALID_OUTPUT: '1' }, { MISMATCH: '1' }]) {
+      const { calls, status, stdout, stderr } = runWallet('native-only', ['--verbose'],
+        { PAM_KWALLET5_LOGIN: 'pending', EMPTY_NAMED: '1', ...extra }, { '.config/gh/hosts.yml': yaml });
+      assert.deepEqual(calls.filter((s) => s.startsWith('kwallet-query')), ['me', ''].map((name) =>
+        "kwallet-query -f Secret Service -r Password for '" + name + "' on 'gh:github.com' kdewallet"));
+      assert.ok(!/sensitive-fixture|exit 0|auth login/.test(stdout + stderr + calls.join('\n')));
+      assert.equal(status, extra.INVALID_OUTPUT || extra.MISMATCH ? 1 : 0, stdout + stderr);
+      if (extra.INVALID_OUTPUT) assert.ok(!calls.some((s) => s.startsWith('gh ')));
+      assert.equal(configCalls(calls).length, status === 0 ? 2 : 0);
     }
   });
 

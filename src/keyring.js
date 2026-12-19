@@ -154,20 +154,27 @@ function reportWallet(state) {
 // daemons can also expose just the native API. Use go-keyring's exact label
 // for the selected account. Never list entries or try other accounts.
 function nativeCredential(hostname, account) {
-  const label = `Password for '${account}' on 'gh:${hostname.toLowerCase()}'`;
-  const result = spawnSync('kwallet-query', ['-f', 'Secret Service', '-r', label, 'kdewallet'], {
-    encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000, killSignal: 'SIGKILL',
-    env: { ...process.env, QT_QPA_PLATFORM: 'offscreen' }
-  });
-  const token = result.stdout?.trim();
-  if (result.status !== 0 || !token || /[\s\0]/.test(token)) {
-    const reason = result.error?.code ?? result.signal ?? `exit ${result.status}`;
-    return { available: false, error: `KWallet is open but kwallet-query could not read the selected GitHub login (${reason}). Check that kwallet-query is installed and the entry belongs to this wallet. Saved GitHub credentials were left intact.` };
+  let reason;
+  for (const user of account ? [account, ''] : ['']) {
+    const label = `Password for '${user}' on 'gh:${hostname.toLowerCase()}'`;
+    const result = spawnSync('kwallet-query', ['-f', 'Secret Service', '-r', label, 'kdewallet'], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000, killSignal: 'SIGKILL',
+      env: { ...process.env, QT_QPA_PLATFORM: 'offscreen' }
+    });
+    const token = result.stdout?.trim();
+    if (result.status === 0 && /^[\w.~+/-]+=*$/.test(token || '')) {
+      console.log('Using the saved GitHub login from the open native KWallet for this run.');
+      // Never write a credential to process.env, files, arguments or logs.
+      const [name] = tokenVariableNames(hostname);
+      return { available: true, repaired: true, expectedLogin: account, ghEnv: { ...process.env, [name]: token } };
+    }
+    reason = result.status === 0 ? (token ? 'invalid output' : 'empty entry') :
+      result.error?.code ?? result.signal ?? `exit ${result.status}`;
+    // Like gh's ActiveToken, try the host's unkeyed slot on an entry miss.
+    // Do not retry a timeout, missing utility or failed wallet open.
+    if (![0, 4].includes(result.status)) break;
   }
-  console.log('Using the saved GitHub login from the open native KWallet for this run.');
-  // Never write a credential to process.env, files, arguments or logs.
-  const [name] = tokenVariableNames(hostname);
-  return { available: true, repaired: true, ghEnv: { ...process.env, [name]: token } };
+  return { available: false, error: `KWallet is open but kwallet-query found no usable GitHub login (${reason}). Check the selected account and keyring provider. Saved GitHub credentials were left intact.` };
 }
 
 // Keep the isolated bus alive through status, API calls and Git setup. Never
@@ -447,7 +454,7 @@ export async function prepareKeyring(config) {
       runOnPrivateBus('pam');
     }
   }
-  if (state.status === 'unlocked' && !state.otherProvider) return { available: true, repaired: true };
+  if (state.status === 'unlocked' && !state.otherProvider) return { available: true, repaired: true, privateBus };
   if (state.inconclusive && !privateBus) return { available: null };
   const hint = readOnly
     ? 'Automatic keyring configuration and unlock skipped.'

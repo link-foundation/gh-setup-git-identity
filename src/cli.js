@@ -409,6 +409,7 @@ async function main() {
     const result = await setupGitIdentity({
       ...options,
       ghEnv: keyring?.ghEnv,
+      expectedLogin: keyring?.expectedLogin,
       // Never replace a recovered login on a temporary bus or via a native lookup.
       authOptions: authenticated && !skipAutoLogin && !keyring?.repaired && !keyring?.privateBus ? authOptions : undefined
     });
@@ -436,9 +437,13 @@ async function main() {
       console.log('');
       console.log('Git identity setup complete!');
       console.log('');
-      console.log('You can verify your configuration with:');
-      console.log(`  gh-setup-git-identity --verify${scope === 'local' ? ' --local' : ''}`);
-      console.log('  gh auth status');
+      if (keyring?.ghEnv || keyring?.privateBus) {
+        console.log('This run used temporary keyring access. Standalone gh still needs an unlocked Secret Service on your session bus.');
+      } else {
+        console.log('You can verify your configuration with:');
+        console.log(`  gh-setup-git-identity --verify${scope === 'local' ? ' --local' : ''}`);
+        console.log('  gh auth status');
+      }
       console.log(`  git config ${scope === 'global' ? '--global' : '--local'} user.name`);
       console.log(`  git config ${scope === 'global' ? '--global' : '--local'} user.email`);
     }

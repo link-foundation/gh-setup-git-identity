@@ -817,6 +817,9 @@ export async function setupGitIdentity(options = {}) {
     identity = await getGitHubUserInfo(userInfoOptions);
   }
   const { username, email } = identity;
+  if (options.expectedLogin && username.toLowerCase() !== options.expectedLogin.toLowerCase()) {
+    throw new Error('The saved KWallet login does not match the selected GitHub account. Git identity was left unchanged.');
+  }
   const expected = { 'user.name': username, 'user.email': email };
 
   log(() => `  GitHub user: ${username}`);
