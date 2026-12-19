@@ -1,5 +1,11 @@
 # gh-setup-git-identity
 
+## 0.10.2
+
+### Patch Changes
+
+- 9543b50: Recover headless KWallet logins when the daemon is disabled or exits without registering the Secret Service. Resume pending logins and allow a one-time PAM unlock even when sudo cannot configure future logins.
+
 ## 0.10.1
 
 ### Patch Changes
