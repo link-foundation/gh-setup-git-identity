@@ -105,7 +105,14 @@ case "$*" in
     if [ "$WALLET" = open ] || [ -e "$HOME/open" ] || { [ "$WALLET" = race ] && [ ! -e "$HOME/timed-out" ]; }; then echo 'variant boolean false'
     else echo 'variant boolean true'; fi ;;
   *Unlock*)
-    if [ "$WALLET" != refused ] && [ -z "$REQUIRE_PAM" ]; then touch "$HOME/open"; fi ;;
+    if [ "$WALLET" = native ] || [ "$WALLET" = refused ]; then
+      echo 'array [] object path "/org/freedesktop/secrets/prompt/p0"'
+      exit 0
+    fi
+    if [ -z "$REQUIRE_PAM" ]; then touch "$HOME/open"; fi ;;
+  *KWallet.isOpen*)
+    if [ "$WALLET" = native ]; then echo 'boolean true'; else echo 'boolean false'; fi ;;
+  *Prompt.Prompt*) touch "$HOME/open" ;;
   *) exit 1 ;;
 esac
 `;
@@ -158,6 +165,7 @@ touch "$HOME/started"
 `, { mode: 0o755 });
       writeFileSync(join(home, 'pam_kwallet_init'), `#!/bin/sh
 echo "pam_kwallet_init $QT_QPA_PLATFORM" >> "$MOCK_CALLS"
+[ "$PAM_KWALLET5_LOGIN" != stale ] || exit 1
 touch "$HOME/open"
 `, { mode: 0o755 });
     },
@@ -193,6 +201,41 @@ if (process.platform === 'linux' && process.versions.bun) {
     assert.ok(calls.some((call) => call.startsWith('gh auth status')));
     assert.deepEqual(loginCalls(calls), []);
     assert.ok(stderr.includes('left intact'));
+  });
+
+  test('a locked wallet falls back once to same-user PAM on a terminal', () => {
+    const env = { MOCK_TTY: '1', REQUIRE_PAM: '1', PAM_KWALLET5_LOGIN: 'stale' };
+    const { status, stderr, stdout, calls } = runWallet('conflict', ['--repair'], env);
+    assert.equal(status, 0, stdout + stderr);
+    const su = calls.findIndex((call) => call.startsWith('su '));
+    const init = calls.lastIndexOf('pam_kwallet_init offscreen');
+    const gh = calls.findIndex((call) => call.startsWith('gh auth status'));
+    assert.ok(su > calls.findIndex((call) => call.includes('.Unlock')) && su < init && init < gh);
+    assert.equal(calls.filter((call) => call.startsWith('su ')).length, 1);
+    assert.deepEqual(loginCalls(calls), []);
+    assert.ok(calls.some((call) => call.includes('QCoreApplication.quit')));
+    const denied = runWallet('conflict', [], { ...env, SU_DENIED: '1' });
+    assert.equal(denied.status, 1);
+    assert.equal(denied.calls.filter((call) => call.startsWith('su ')).length, 1);
+    assert.ok(!denied.calls.some((call) => call.startsWith('gh ')));
+  });
+
+  test('complete a pending Secret Service request only for a natively open wallet', () => {
+    const { status, stderr, calls } = runWallet('native');
+    assert.equal(status, 0, stderr);
+    const native = calls.findIndex((call) => call.includes('--dest=:1.43 /modules/kwalletd6 org.kde.KWallet.isOpen string:kdewallet'));
+    const prompt = calls.findIndex((call) => call.includes('--dest=:1.43 /org/freedesktop/secrets/prompt/p0 org.freedesktop.Secret.Prompt.Prompt'));
+    const check = calls.findLastIndex((call) => call.includes('.Properties.Get'));
+    assert.ok(native > 0 && native < prompt && prompt < check && check < calls.findIndex((call) => call.startsWith('gh ')));
+    assert.ok(!calls.some((call) => call.startsWith('su ')));
+  });
+
+  test('no terminal or token input never starts su after a refused unlock', () => {
+    for (const [args, env] of [[[], {}], [['--with-token'], { MOCK_TTY: '1' }]]) {
+      const { calls, status } = runWallet('refused', args, env);
+      assert.equal(status, 1);
+      assert.ok(!calls.some((call) => /^(su |gh |dbus-run-session)|QCoreApplication.quit|Prompt.Prompt/.test(call)));
+    }
   });
 
   test('provider conflicts respect inspection modes, opt-outs and missing wallet files', () => {

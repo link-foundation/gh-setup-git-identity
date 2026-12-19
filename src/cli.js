@@ -340,7 +340,7 @@ async function main() {
     };
 
     if (!authenticated) {
-      if (keyring && (!keyring.available || keyring.repaired)) {
+      if (keyring && (!keyring.available || keyring.repaired || keyring.privateBus)) {
         throw new Error('Could not confirm keyring access. Check D-Bus and KWallet before retrying. Saved GitHub credentials were left intact.');
       }
       if (skipAutoLogin) {

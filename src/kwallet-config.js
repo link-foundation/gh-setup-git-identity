@@ -101,6 +101,14 @@ function run(command, args) {
   return spawnSync(command, args, { stdio: 'ignore', timeout: 5000, killSignal: 'SIGKILL' }).status === 0;
 }
 
+// Other services may be missing or read-only. Check su's actual stack before
+// attempting an authentication that would otherwise have no effect.
+export function suReady({ dir = '/etc/pam.d', module = installedModule(), uid = process.getuid() } = {}) {
+  if (!uid || !module || !existsSync('/usr/bin/su')) return false;
+  const text = readOptional(join(dir, 'su'));
+  return pamEdits(text, module).length === 0;
+}
+
 export function configurePam({
   dir = '/etc/pam.d', module = installedModule(), execute = run, log = console.log, warn = console.warn
 } = {}) {
