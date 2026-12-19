@@ -1,5 +1,11 @@
 # gh-setup-git-identity
 
+## 0.10.5
+
+### Patch Changes
+
+- c9425d1: Keep headless keyring logins when primary email access is restricted. Use the account's profile email or GitHub.com noreply address consistently during setup and verification, and handle cancelled GitHub CLI operations cleanly.
+
 ## 0.10.4
 
 ### Patch Changes
