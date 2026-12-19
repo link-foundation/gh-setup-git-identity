@@ -261,6 +261,36 @@ if (process.platform === 'linux' && process.versions.bun) {
     assert.ok(!denied.calls.some((call) => call.startsWith('gh ')));
   });
 
+  test('denied sudo does not block a one-time wallet login when no daemon registers', () => {
+    const env = { MOCK_TTY: '1', NO_SUDO: '1', ONLY_DAEMON: 'none', PAM_KWALLET5_LOGIN: 'stale' };
+    for (const args of [[], ['--repair']]) {
+      const { calls, status, stdout, stderr, inspected } = runWallet('conflict', args, env);
+      assert.equal(status, 0, stdout + stderr);
+      assert.ok(stderr.includes('sudo -v && gh-setup-git-identity --configure-kwallet-pam'));
+      assert.ok(!stdout.includes('Started kwalletd5'));
+      const login = calls.findIndex((call) => call.startsWith('wallet-pam pam_kwallet5.so '));
+      const gh = calls.findIndex((call) => call.startsWith('gh auth status'));
+      assert.ok(login > calls.indexOf('kwalletd5 offscreen') && login < calls.lastIndexOf('pam_kwallet_init offscreen') && login < gh);
+      assert.ok(!calls.some((call) => call.startsWith('su ')));
+      assert.deepEqual(loginCalls(calls), []);
+      assert.equal(configCalls(calls).length, 2);
+      assert.deepEqual(inspected.slice(0, 2), [hosts, 'saved wallet']);
+      assert.deepEqual(inspected.slice(5), ['@include common-auth\n', '@include common-auth\n',
+        'auth optional pam_kwallet5.so\nsession optional pam_kwallet5.so auto_start\n']);
+    }
+  });
+
+  test('a private PAM login requires a terminal and stops after one failed attempt', () => {
+    for (const [args, env, attempts] of [[[], {}, 0], [['--with-token'], { MOCK_TTY: '1' }, 0],
+      [[], { MOCK_TTY: '1', PAM_DENIED: '1' }, 1]]) {
+      const { status, calls, stderr } = runWallet('conflict', args, { NO_SUDO: '1', REQUIRE_PAM: '1', ...env });
+      assert.equal(status, 1, stderr);
+      assert.equal(calls.filter((call) => call.startsWith('wallet-pam ')).length, attempts);
+      assert.ok(!calls.some((call) => /^(gh |su )/.test(call)));
+      assert.ok(stderr.includes('left intact'));
+    }
+  });
+
   test('complete a pending Secret Service request only for a natively open wallet', () => {
     const { status, stderr, calls } = runWallet('native');
     assert.equal(status, 0, stderr);

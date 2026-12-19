@@ -82,7 +82,7 @@ export function configureUser(home, configDir, log = console.log) {
   }
 }
 
-function installedModule() {
+export function installedModule() {
   const dirs = ['/usr/lib/security', '/usr/lib64/security', '/lib/security', '/lib64/security'];
   for (const name of readdirSync('/usr/lib')) {
     if (name.includes('-linux-')) dirs.push(join('/usr/lib', name, 'security'));

@@ -9,9 +9,11 @@ import * as config from '../../src/kwallet-config.js';
 const configure = config.configurePam;
 const suReady = config.suReady;
 const pam = { dir: join(process.env.HOME, 'pam.d'), module: 'pam_kwallet5.so' };
+if (process.env.NO_SUDO) pam.execute = () => false;
 mock.module('../../src/kwallet-config.js', () => ({
   ...config,
   initScripts: [join(process.env.HOME, 'pam_kwallet_init')],
+  installedModule: () => pam.module,
   configurePam: () => configure(pam),
   suReady: () => suReady({ ...pam, uid: 1000 })
 }));
@@ -22,6 +24,12 @@ const execute = commands.spawnSync;
 mock.module('node:child_process', () => ({
   ...commands,
   spawnSync(command, args, options) {
+    if (command === '/usr/bin/python3') {
+      appendFileSync(process.env.MOCK_CALLS, `wallet-pam ${args.slice(2).join(' ')}\n`);
+      if (!process.env.MOCK_TTY || !process.env.NO_SUDO || process.env.PAM_DENIED ||
+          options.env.PAM_KWALLET5_LOGIN || options.stdio !== 'inherit') return { status: 1 };
+      return execute(args.at(-1), [], { ...options, env: { ...options.env, PAM_KWALLET5_LOGIN: 'private' } });
+    }
     if (command !== '/usr/bin/su') return execute(command, args, options);
     appendFileSync(process.env.MOCK_CALLS, `su ${args.join(' ')}\n`);
     if (!process.env.MOCK_TTY || process.env.SU_DENIED || options.env.PAM_KWALLET5_LOGIN) return { status: 1 };
