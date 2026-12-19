@@ -78,7 +78,7 @@ const config = makeConfig({
       })
       .option('keyring-fix', {
         type: 'boolean',
-        description: 'Configure and unlock headless KWallet (disable with --no-keyring-fix)',
+        description: 'Repair headless keyring access (disable with --no-keyring-fix)',
         default: !getenv('GH_SETUP_GIT_IDENTITY_NO_KEYRING_FIX', false)
       })
       .option('configure-kwallet-pam', {
@@ -298,7 +298,10 @@ async function main() {
     }
 
     let keyring = await prepareKeyring(config);
-    if (keyring?.error && !config.verify) throw new Error(keyring.error);
+    if (keyring?.error && !config.verify) {
+      console.error(keyring.error);
+      process.exit(1);
+    }
 
     // Handle --verify mode
     if (config.verify) {
@@ -321,7 +324,10 @@ async function main() {
       // confirmed repair, never for a network timeout or a read-only run.
       if (error.code !== 'ETIMEDOUT' || !keyring || !config.keyringFix || config.dryRun) throw error;
       const retry = await prepareKeyring(config);
-      if (retry?.error) throw new Error(retry.error);
+      if (retry?.error) {
+        console.error(retry.error);
+        process.exit(1);
+      }
       if (!retry?.repaired) throw error;
       keyring = retry;
       statusOptions.ghEnv = retry.ghEnv;

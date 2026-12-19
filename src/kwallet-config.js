@@ -132,6 +132,7 @@ export function configurePam({
   }
   let sudo;
   let success = true;
+  const denied = [];
   for (const service of ['sshd', 'login', 'su']) {
     const file = join(dir, service);
     // Never create a partial stack for a missing service or replace a symlink.
@@ -149,12 +150,15 @@ export function configurePam({
     if (!execute('/usr/bin/sed', args)) {
       sudo ??= execute('/usr/bin/sudo', ['-n', 'true']);
       if (!sudo || !execute('/usr/bin/sudo', ['-n', '/usr/bin/sed', ...args])) {
-        warn(`Cannot update ${file} for KWallet auto-unlock (${module}, optional auth and session with auto_start force_run). Authorize sudo and rerun as your user: sudo -v && gh-setup-git-identity --configure-kwallet-pam`);
-        success = false;
+        denied.push(file);
         continue;
       }
     }
     log(`Configured ${module} for password login and automatic unlock in ${file}`);
+  }
+  if (denied.length) {
+    warn(`Cannot update ${denied.join(', ')} for KWallet auto-unlock (${module}, optional auth and session with auto_start force_run). Authorize sudo and rerun as your user with sudo -v && gh-setup-git-identity --configure-kwallet-pam`);
+    return false;
   }
   return success;
 }

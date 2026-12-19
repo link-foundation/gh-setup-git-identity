@@ -49,7 +49,8 @@ test('PAM rules are idempotent and only missing flags are added', () => {
 test('PAM escalates only with noninteractive sudo and gives recovery instructions on denial', () => {
   const dir = mkdtempSync(join(tmpdir(), 'wallet-pam-'));
   try {
-    writeFileSync(join(dir, 'sshd'), '@include common-auth\n');
+    const services = ['sshd', 'login', 'su'];
+    for (const service of services) writeFileSync(join(dir, service), '@include common-auth\n');
     for (const allow of [false, true]) {
       const calls = [];
       const warnings = [];
@@ -66,8 +67,10 @@ test('PAM escalates only with noninteractive sudo and gives recovery instruction
         assert.deepEqual(calls[2], ['/usr/bin/sudo', '-n', ...calls[0]]);
         assert.equal(warnings.length, 0);
       } else {
-        assert.equal(calls.length, 2);
-        assert.ok(warnings[0].includes('sshd') && warnings[0].includes('sudo -v && gh-setup-git-identity'));
+        assert.equal(calls.length, services.length + 1);
+        assert.equal(warnings.length, 1);
+        for (const service of services) assert.ok(warnings[0].includes(join(dir, service)));
+        assert.ok(warnings[0].includes('sudo -v && gh-setup-git-identity'));
       }
     }
   } finally {
@@ -269,11 +272,12 @@ touch "$HOME/open"
 if (process.platform === 'linux' && process.versions.bun) {
   test('unlock the matching GNOME collection on the original bus, preferring login over default like gh', () => {
     const yaml = 'github.com:\n  user: me\n  users:\n    me:\n';
-    for (const [args, env, collection] of [
+    for (const [args, env, collection, config = yaml] of [
       [[], { SLOT: 'me' }, 'Default_5fkeyring'],
+      [[], { SLOT: 'me' }, 'Default_5fkeyring', hosts],
       [['--repair'], { LOGIN_COLLECTION: '1' }, 'login']
     ]) {
-      const { calls, stdout, stderr, status, inspected } = runWallet('gnome', args, env, { '.config/gh/hosts.yml': yaml });
+      const { calls, stdout, stderr, status, inspected } = runWallet('gnome', args, env, { '.config/gh/hosts.yml': config });
       assert.equal(status, 0, stdout + stderr);
       const lookup = calls.findIndex((s) => s.startsWith('busctl ') && s.includes('service gh:github.com username me'));
       const unlock = calls.findIndex((s) => s.includes('.Unlock array:objpath:/org/freedesktop/secrets/collection/' + collection));
@@ -445,7 +449,7 @@ if (process.platform === 'linux' && process.versions.bun) {
   });
 
   test('reuse an open native wallet alongside a locked provider without switching buses', () => {
-    const { status, stderr, stdout, calls, inspected } = runWallet('foreign', ['--verbose'], {}, { open: '' });
+    const { status, stderr, stdout, calls, inspected } = runWallet('foreign', ['--verbose'], { EMPTY_NAMED: '1' }, { open: '' });
     assert.equal(status, 0, stdout + stderr);
     // Single-account gh stored its active credential with an empty username.
     assert.ok(calls.includes("kwallet-query -f Secret Service -r Password for '' on 'gh:github.com' kdewallet"));
@@ -463,9 +467,10 @@ if (process.platform === 'linux' && process.versions.bun) {
     for (const env of [{}, { PAM_KWALLET5_LOGIN: 'pending', QUERY_FAILURE: '1', MOCK_TTY: '1' }]) {
       const { calls, status, stdout, stderr } = runWallet('native-only', ['--verbose'], env);
       assert.equal(status, 1);
-      assert.equal(calls.filter((s) => s.startsWith('kwallet-query')).length, env.QUERY_FAILURE ? 1 : 0);
+      assert.equal(calls.filter((s) => s.startsWith('kwallet-query')).length, env.QUERY_FAILURE ? 2 : 0);
       assert.ok(!calls.some((s) => /^(gh |su |wallet-pam )/.test(s)));
       assert.ok(!(stdout + stderr).includes('sensitive-fixture') && stderr.includes('left intact'));
+      assert.ok(!stderr.includes('Stack trace'));
     }
   });
 

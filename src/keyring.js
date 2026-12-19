@@ -18,9 +18,9 @@ function keyringAccount(yaml, hostname) {
   const host = Object.entries(hosts || {}).find(([name]) => name.toLowerCase() === hostname.toLowerCase())?.[1];
   if (!host || typeof host !== 'object' || host.oauth_token || host.users?.[host.user]?.oauth_token) return;
   if (host.user != null && typeof host.user !== 'string') throw new Error('Invalid gh account');
-  // Before the users map, gh stored a single host credential under ''
-  // even when hosts.yml included a user field.
-  return host.users ? host.user ?? '' : '';
+  // gh tries the active name even if the users map is absent. Both
+  // lookups below also support older, unkeyed host credentials.
+  return host.user ?? '';
 }
 
 export function usesKeyring(yaml, hostname) {
@@ -200,7 +200,7 @@ async function startDaemon(state, verbose) {
       child.once('spawn', () => resolve());
     });
     if (failure) {
-      if (verbose) console.log(`Cannot start ${name} (${failure}).`);
+      if (verbose) console.log(failure === 'ENOENT' ? `Skipping ${name} (not installed).` : `Cannot start ${name} (${failure}).`);
       continue;
     }
     child.unref();
@@ -219,7 +219,7 @@ async function startDaemon(state, verbose) {
     }
     if (state.owner || state.nativeLocked !== undefined || state.running === undefined) return state;
   }
-  console.warn('No KWallet daemon registered the Secret Service. Check that ksecretd, kwalletd6 or kwalletd5 is installed with Secret Service support.');
+  if (verbose) console.log('No KWallet daemon registered the Secret Service during startup.');
   return state;
 }
 
