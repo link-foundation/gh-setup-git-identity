@@ -33,6 +33,9 @@ bus.addMethodHandler((message) => {
 });
 await bus.requestName('org.freedesktop.secrets');
 if (!command.length) {
+  // Never send the caller's pending PAM session to the simulated daemon.
+  delete process.env.PAM_KWALLET5_LOGIN;
+  process.env.XDG_RUNTIME_DIR = '/dev/null';
   await bus.requestName('org.kde.kwalletd6');
   command.push('bun', '-e', `
     import { inspectWallet, unlock } from './src/keyring.js';

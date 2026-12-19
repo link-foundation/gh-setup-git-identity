@@ -53,16 +53,31 @@ mock.module(process.env.CONFIG, () => ({ ...config, configurePam: () => false })
 MOCK
 export CONFIG="$PWD/src/kwallet-config.js"
 export DAEMON="$(command -v gnome-keyring-daemon)"
-expect <<'TCL'
+for mode in interrupt wrong normal; do
+    MODE="$mode" expect <<'TCL'
 spawn bun --preload $env(HOME)/test.js src/cli.js --verbose
 expect {
-    "GNOME Keyring password" { send "disposable-fixture\r" }
+    "GNOME Keyring password" {
+        switch $env(MODE) {
+            interrupt { send "\003"; set code 130 }
+            wrong { send "wrong-fixture\r"; set code 1 }
+            normal { send "disposable-fixture\r"; set code 0 }
+        }
+    }
     timeout { exit 1 }
     eof { exit 1 }
 }
-expect eof
-exit [lindex [wait] 3]
+expect {
+    -re {Stack trace|disposable-fixture|wrong-fixture|GNOME Keyring password} { exit 1 }
+    eof { exit [expr {[lindex [wait] 3] != $code}] }
+    timeout { exit 1 }
+}
 TCL
+    if [[ $mode != normal ]]; then
+        test "$(locked)" = 'b true'
+        test ! -f "$HOME/.gitconfig"
+    fi
+done
 test "$(locked)" = 'b false'
 test "$(git config --file "$HOME/.gitconfig" user.email)" = fixture@example.test
 # A separate process on the original bus, with no inherited token or wrapper.
