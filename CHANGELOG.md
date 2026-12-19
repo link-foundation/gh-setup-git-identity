@@ -1,5 +1,11 @@
 # gh-setup-git-identity
 
+## 0.10.4
+
+### Patch Changes
+
+- 0fb629c: Recover saved GitHub credentials on the headless session bus, handle native KWallet account fallback, and clean up interrupted password prompts without requiring Python.
+
 ## 0.10.3
 
 ### Patch Changes
