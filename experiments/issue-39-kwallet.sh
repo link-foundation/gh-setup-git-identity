@@ -1,5 +1,5 @@
 #!/bin/bash
-# Run as a non-root user on Ubuntu 24.04 with gh, Bun, dbus-next, libkf5wallet-bin,
+# Run as a non-root user on Ubuntu 24.04 with gh, Bun, @particle/dbus-next, libkf5wallet-bin,
 # libqca-qt5-2-plugins, libpam-kwallet5, socat, libsecret-tools, libnss-wrapper,
 # libpam0g-dev, expect and dbus-run-session. PREFIX may point to extracted packages.
 set -eu
@@ -79,8 +79,8 @@ MOCK
 # Reproduce a normal invocation with no pending PAM login first.
 printf '[Wallet]\nEnabled=false\n[org.freedesktop.secrets]\napiEnabled=false\n' > "$root/.config/kwalletrc"
 "${sandbox[@]}" CONFIG="$PWD/src/kwallet-config.js" INIT="$init" \
-    PYTHONPATH="${PYTHONPATH:-}" dbus-run-session -- /usr/bin/python3 \
-    experiments/issue-39-secret-service.py "$(command -v bun)" \
+    NODE_PATH="${NODE_PATH:-}" dbus-run-session -- bun \
+    experiments/issue-39-secret-service.mjs "$(command -v bun)" \
     --preload "$root/test.js" src/cli.js --verbose
 test "$(git config --file "$root/.gitconfig" user.email)" = fixture@example.test
 rm "$root/.gitconfig"
@@ -92,8 +92,8 @@ for pending in 1 lost-env ''; do
     if [[ -n $pending ]]; then session+=("$root/session"); fi
     if [[ $pending == lost-env ]]; then session+=(/usr/bin/env -u PAM_KWALLET5_LOGIN); fi
     "${sandbox[@]}" CONFIG="$PWD/src/kwallet-config.js" INIT="$init" PENDING="$pending" \
-        PYTHONPATH="${PYTHONPATH:-}" dbus-run-session -- "/usr/bin/python3" \
-        experiments/issue-39-secret-service.py "${session[@]}" "$(command -v bun)" \
+        NODE_PATH="${NODE_PATH:-}" dbus-run-session -- bun \
+        experiments/issue-39-secret-service.mjs "${session[@]}" "$(command -v bun)" \
         --preload "$root/test.js" src/cli.js --repair --verbose
     test "$(git config --file "$root/.gitconfig" user.email)" = fixture@example.test
     rm "$root/.gitconfig"
@@ -118,9 +118,9 @@ for mode in normal native slow; do
     policy=()
     if [[ $mode == native ]]; then policy=(XDG_CONFIG_DIRS="$root/policy" NATIVE_ONLY=1); fi
     "${sandbox[@]}" CONFIG="$PWD/src/kwallet-config.js" INIT="$init" \
-        "${policy[@]}" MODULE="$module kwalletd=$root/daemon" NO_SUDO=1 PYTHONPATH="${PYTHONPATH:-}" \
+        "${policy[@]}" MODULE="$module kwalletd=$root/daemon" NO_SUDO=1 NODE_PATH="${NODE_PATH:-}" \
         expect <<'TCL'
-spawn dbus-run-session -- /usr/bin/python3 experiments/issue-39-secret-service.py bun --preload $env(HOME)/test.js src/cli.js --verbose
+spawn dbus-run-session -- bun experiments/issue-39-secret-service.mjs bun --preload $env(HOME)/test.js src/cli.js --verbose
 expect {
     "Password: " { send "disposable-wallet-fixture\r" }
     timeout { exit 1 }
