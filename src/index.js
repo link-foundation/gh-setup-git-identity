@@ -50,8 +50,20 @@ function createDefaultLogger(options = {}) {
  * @returns {Promise<{stdout: string, stderr: string, exitCode: number}>}
  */
 function execCommand(command, args = [], options = {}) {
-  return new Promise((resolve) => {
-    const child = spawn(command, args, { stdio: 'pipe', shell: false, ...options });
+  return new Promise((resolve, reject) => {
+    const { timeoutMs, ...spawnOptions } = options;
+    const child = spawn(command, args, { stdio: 'pipe', shell: false, ...spawnOptions });
+
+    // A keyring can become unavailable between inspection and any gh call.
+    // Keep interactive login outside this deadline.
+    const timer = command === 'gh' ? setTimeout(() => {
+      child.kill('SIGKILL');
+      child.stdout.destroy();
+      child.stderr.destroy();
+      const error = new Error(`gh ${args.slice(0, 2).join(' ')} timed out. Check the session D-Bus and unlock the keyring, then retry.`);
+      error.code = 'ETIMEDOUT';
+      reject(error);
+    }, timeoutMs ?? (args[1] === 'status' ? 15000 : 30000)) : undefined;
 
     let stdout = '';
     let stderr = '';
@@ -65,14 +77,16 @@ function execCommand(command, args = [], options = {}) {
     });
 
     child.on('close', (exitCode) => {
+      clearTimeout(timer);
       resolve({
         stdout: stdout.trim(),
         stderr: stderr.trim(),
-        exitCode: exitCode || 0
+        exitCode: exitCode ?? 1
       });
     });
 
     child.on('error', (error) => {
+      clearTimeout(timer);
       resolve({
         stdout: stdout.trim(),
         stderr: error.message,
@@ -282,6 +296,8 @@ export async function runGhAuthSetupGit(options = {}) {
  *
  * @param {Object} options - Options
  * @param {string} options.hostname - Check the active account for this host
+ * @param {number} options.timeoutMs - Deadline for each status call (default 15000)
+ * @param {boolean} options.showStatus - Display gh's status output
  * @param {boolean} options.verbose - Enable verbose logging
  * @param {Object} options.logger - Custom logger
  * @returns {Promise<boolean>} True if authenticated
@@ -296,14 +312,18 @@ export async function isGhAuthenticated(options = {}) {
 
   log.debug(() => `Running: gh ${args.join(' ')}`);
 
-  let result = await execCommand('gh', args);
+  let result = await execCommand('gh', args, { timeoutMs: options.timeoutMs });
   if (hostname && result.exitCode !== 0 && /^unknown flag: --active\r?$/m.test(result.stderr)) {
     // Older GitHub CLI releases can scope status to a host but cannot filter by active account.
     args.pop();
     log.debug(() => `Running: gh ${args.join(' ')}`);
-    result = await execCommand('gh', args);
+    result = await execCommand('gh', args, { timeoutMs: options.timeoutMs });
   }
 
+  if (options.showStatus) {
+    if (result.stdout) logger.log(result.stdout);
+    if (result.stderr) logger.error(result.stderr);
+  }
   if (result.exitCode !== 0) {
     log.debug(() => `GitHub CLI is not authenticated: ${result.stderr}`);
     return false;
@@ -348,7 +368,7 @@ function queryGitHub(endpoint, filter, hostname) {
   return execCommand('gh', args);
 }
 
-function environmentTokenVariable(hostname) {
+export function environmentTokenVariable(hostname) {
   const host = (hostname || process.env.GH_HOST || defaultAuthOptions.hostname).toLowerCase();
   const useCloudToken = /(?:^|\.)(?:github\.com|github\.localhost)$|\.ghe\.com$/.test(host);
   const names = useCloudToken
@@ -899,6 +919,9 @@ export async function checkGitIdentity(options = {}) {
   const { scope = 'global', hostname, verbose = false, logger = console } = options;
   const { sources } = await inspectGitIdentity({ verbose, logger });
 
+  if (options.githubError) {
+    return { github: null, githubError: options.githubError, sources, mismatches: [], missing: [], overrides: [], matches: null };
+  }
   let github = null;
   let githubError = null;
   try {

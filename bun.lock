@@ -5,6 +5,7 @@
     "": {
       "name": "gh-setup-git-identity",
       "dependencies": {
+        "js-yaml": "^4.1.1",
         "lino-arguments": "^0.2.1",
         "log-lazy": "^1.0.4",
         "yargs": "^17.7.2",
